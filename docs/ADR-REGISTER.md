@@ -67,3 +67,4 @@ Date: 2026-12-02. All entries reflect the design conversation; formal repository
 | 32 | Cancellation | Graceful default, immediate termination and supported rollback | No assumed reversibility; report completed effects. |
 | 33 | Communication | Continuous audit, milestone notifications and immediate exceptions | Director context protected from routine noise. |
 | 34 | Documentation | Mandatory ADRs for significant architecture; standard README/changelog | Maintain traceability and update docs with changes. |
+| 35 | Implementation language, packaging and configuration format | Python 3.11+, pydantic contracts, strict YAML configuration (proposed) | Matches sibling services; human-readable config; interim YAML activation record until Phase 4. |

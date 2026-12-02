@@ -1,0 +1,15 @@
+# Crows Nest agent runtime: deployment-wide configuration.
+#
+# Settings here are the mandatory top layer of the configuration hierarchy:
+#   global (this file) -> agent definition -> task contract
+# Lower layers can only narrow what is allowed here, never widen it.
+schema_version: 1
+
+policy:
+  # Highest side-effect class any task may reach: read | prepare | modify | execute
+  max_side_effect: modify
+  # Tools no task may execute, whatever an agent or task asks for.
+  denied_tools: []
+
+# Directory of agent definitions, relative to this file. One agent per file.
+agents_dir: agents

@@ -1,0 +1,27 @@
+# Example specialist: read-only research over local sources.
+schema_version: 1
+
+agent:
+  name: researcher
+  version: 1
+  role: specialist                # director | specialist | validator
+  description: Research and summarise material from approved read-only sources.
+  model:                          # exactly one approved model per definition
+    provider: local
+    name: example-model
+    version: "1"
+  system_prompt: |
+    You are a careful research specialist. Cite the source of every claim.
+  # Speciality restriction: only these tools are discoverable or usable.
+  # Remove this key (or set it to null) for unrestricted discovery.
+  tool_restriction: [search]
+  max_side_effect: read
+  planning_required: true
+
+# Human sign-off. Without this block the definition loads as a draft and
+# cannot run. A new version of the agent needs a new sign-off.
+activation:
+  approved_by: operator
+  approved_at: 2026-12-02T09:00:00Z
+  evaluation_evidence: evals/researcher-v1
+  note: Example definition for local development.
