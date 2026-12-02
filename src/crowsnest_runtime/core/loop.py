@@ -55,6 +55,10 @@ from .ports import (
     ToolSpec,
 )
 
+# Identical failing calls in a row: warn the agent at the first number, pause at the second.
+REPEAT_WARNING_AT = 2
+REPEAT_PAUSE_AT = 3
+
 
 class ModelRouter(Protocol):
     def complete(self, approved: ModelRef, request: ModelRequest) -> ModelResponse: ...
@@ -81,6 +85,8 @@ class _Run:
     skills: dict[str, tuple[SkillSpec, SkillProvider]] = field(default_factory=dict)
     loaded_skills: set[str] = field(default_factory=set)
     environment: TaskEnvironment | None = None
+    last_failure: str | None = None
+    failure_repeats: int = 0
 
     def usage(self) -> ResourceUsage:
         return ResourceUsage(
@@ -465,6 +471,7 @@ class AgentRuntime:
                     trusted=False,
                 )
             )
+            self._track_repeats(run, name, response.arguments, failed=True)
             return
 
         if outcome.ok:
@@ -485,10 +492,47 @@ class AgentRuntime:
                 causation_id=intended.event_id,
             )
             payload = {"tool": name, "error": outcome.error}
+            if outcome.output is not None:
+                # Diagnostics (e.g. stderr) let the agent correct itself instead of repeating.
+                payload["output"] = outcome.output
         # Tool output is external content: data, never instructions (ADR-25).
         run.messages.append(
             Message(role=Role.TOOL, content=json.dumps(payload, default=str), trusted=False)
         )
+        self._track_repeats(run, name, response.arguments, failed=not outcome.ok)
+
+    def _track_repeats(
+        self, run: _Run, name: str, arguments: dict[str, Any], *, failed: bool
+    ) -> None:
+        """Stop an agent from burning its budget on the same failing call (FR11)."""
+        if not failed:
+            run.last_failure, run.failure_repeats = None, 0
+            return
+        key = f"{name}:{json.dumps(arguments, sort_keys=True, default=str)}"
+        if key == run.last_failure:
+            run.failure_repeats += 1
+        else:
+            run.last_failure, run.failure_repeats = key, 1
+        if run.failure_repeats >= REPEAT_PAUSE_AT:
+            raise self._pause(
+                run,
+                "no_progress",
+                f"'{name}' failed {run.failure_repeats} times in a row with identical arguments",
+            )
+        if run.failure_repeats >= REPEAT_WARNING_AT:
+            run.emit.emit("progress.warning", {"tool": name, "repeats": run.failure_repeats})
+            run.messages.append(
+                Message(
+                    role=Role.TOOL,
+                    content=json.dumps(
+                        {
+                            "notice": f"This exact {name} call has failed "
+                            f"{run.failure_repeats} times. Read the error output and change "
+                            "your approach; repeating it again will stop the task."
+                        }
+                    ),
+                )
+            )
 
     def _load_skill(self, run: _Run, response: ModelResponse) -> None:
         """Load skill instructions into context. Never changes permissions (ADR-12)."""
@@ -599,10 +643,16 @@ class AgentRuntime:
             raise self._fail(run, "model_error", f"{type(exc).__name__}: {exc}") from None
         run.model_calls += 1
         run.tokens += response.tokens_used
-        run.emit.emit(
-            "model.responded",
-            {"stage": stage, "kind": response.kind, "tokens": response.tokens_used},
-        )
+        payload: dict[str, Any] = {
+            "stage": stage,
+            "kind": response.kind,
+            "tokens": response.tokens_used,
+        }
+        if response.usage is not None:
+            payload["usage"] = response.usage.model_dump()
+        if response.provider_model is not None:
+            payload["provider_model"] = response.provider_model
+        run.emit.emit("model.responded", payload)
         return response
 
     def _finish(

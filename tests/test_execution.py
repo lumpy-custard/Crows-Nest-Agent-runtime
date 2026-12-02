@@ -332,7 +332,7 @@ def test_terminal_clamps_timeout_and_output(tmp_path):
     seen = {}
 
     class Backend(FakeBackend):
-        def exec(self, handle, argv, *, timeout_s, max_output):
+        def exec(self, handle, argv, *, timeout_s, max_output, stdin=None):
             seen.update(timeout=timeout_s, max_output=max_output)
             return ExecResult(exit_code=3, stderr="boom")
 
@@ -353,3 +353,18 @@ def test_host_user_refuses_root(monkeypatch):
     monkeypatch.setattr(os, "getuid", lambda: 0)
     with pytest.raises(RuntimeError, match="root"):
         host_user()
+
+
+def test_terminal_python_runs_via_stdin(tmp_path):
+    from crowsnest_runtime.execution import PYTHON_TOOL, TerminalTool
+
+    b = FakeBackend()
+    h = b.start(_spec(tmp_path))
+    tool = TerminalTool(b, h)
+    assert {t.name for t in tool.list_tools()} == {TERMINAL_TOOL, PYTHON_TOOL}
+    code = "print('it''s quoted \"fine\"')\nfor i in range(2):\n    print(i)\n"
+    assert tool.invoke(PYTHON_TOOL, {"code": code}, "k1").ok
+    assert b.commands[-1] == ["python3", "-"] and b.stdins[-1] == code
+    assert tool.invoke(TERMINAL_TOOL, {"command": "ls"}, "k2").ok
+    assert b.commands[-1] == ["sh", "-c", "ls"] and b.stdins[-1] is None
+    assert not tool.invoke(PYTHON_TOOL, {"code": "  "}, "k3").ok

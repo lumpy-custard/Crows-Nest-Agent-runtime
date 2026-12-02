@@ -117,3 +117,15 @@ def test_worker_removed_and_outputs_kept(tmp_path):
     assert r.returncode != 0
     assert (e.workspace.out / "report.txt").read_text() == "result\n"
     assert not e.workspace.work.exists()
+
+
+def test_python_via_stdin(env):
+    tool = env.tools[0]
+    code = (
+        "import csv, sys\n"
+        "rows = list(csv.reader(open('/shared/ref/input.txt')))\n"
+        "print(len(rows), 'it\\'s \"ok\"')\n"
+    )
+    out = tool.invoke("terminal.python", {"code": code}, uuid.uuid4().hex).output
+    assert out["exit_code"] == 0, out
+    assert out["stdout"].strip() == '1 it\'s "ok"'

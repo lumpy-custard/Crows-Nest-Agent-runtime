@@ -4,10 +4,11 @@ from .docker import DockerBackend, build_run_args
 from .environment import ContainerEnvironmentProvider
 from .fake import FakeBackend
 from .spec import ExecResult, Mount, ResourceLimits, WorkerSpec
-from .terminal import TERMINAL_TOOL, TerminalTool
+from .terminal import PYTHON_TOOL, TERMINAL_TOOL, TerminalTool
 from .workspace import WorkspaceManager
 
 __all__ = [
+    "PYTHON_TOOL",
     "TERMINAL_TOOL",
     "ContainerEnvironmentProvider",
     "DockerBackend",

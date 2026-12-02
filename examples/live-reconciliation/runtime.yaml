@@ -1,0 +1,43 @@
+# Live acceptance configuration: a real LLM through an OpenAI-compatible
+# endpoint, with isolated Docker workers. Synthetic data only.
+schema_version: 1
+
+policy:
+  max_side_effect: modify
+  denied_tools: []
+
+agents_dir: agents
+results_dir: ../../var/live/results
+
+execution:
+  backend: docker
+  image: crowsnest-runtime-worker:latest
+  workspace_root: ../../var/live/workspaces
+  command_timeout_seconds: 60
+  max_output_chars: 4000      # keep tool output small for an 8B model's context
+
+models:
+  - ref: {provider: crowsnest-gateway, name: quark-reconciliation}
+    type: openai_compatible
+    # The Crows Nest LLM Gateway (logical model -> Qwen/Qwen3-8B). Any
+    # OpenAI-compatible endpoint works; the live test can override this URL
+    # with CROWSNEST_LLM_BASE_URL.
+    base_url: http://172.19.0.8:8000/v1
+    expected_upstream_model: Qwen/Qwen3-8B
+    timeout_seconds: 660
+    connect_timeout_seconds: 5
+    max_output_tokens: 16384
+    # Qwen3 thinking mode writes much more reliable code. Reasoning arrives in a
+    # separate field the adapter ignores. It needs a gateway upstream timeout of
+    # several minutes (set to 600 s); the adapter waits slightly longer.
+    # JSON mode stays off: guided decoding slows thinking replies, and the adapter
+    # validates every reply strictly anyway (with bounded repair retries).
+    temperature: 0.6          # Qwen3 thinking-mode recommendation
+    json_mode: false
+    max_format_retries: 2
+    extra_body:
+      chat_template_kwargs: {enable_thinking: true}
+      top_p: 0.95
+      top_k: 20
+      min_p: 0
+    on_missing_usage: estimate

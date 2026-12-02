@@ -100,6 +100,16 @@ Persist action intent before external invocation. Use stable idempotency keys fo
 
 Containers are disposable; reconstruct from pinned image, durable checkpoints and authorised workspace artefacts. Arbitrary in-memory process state is not guaranteed recoverable; checkpoint at safe boundaries. Enforce filesystem/network/resource isolation and deny host socket/credential mounts. Use separate policy gates before consequential side effects; retrospective result review is insufficient for high-risk actions.
 
+## Model adapters (ADR-37)
+Model access goes through the `ModelAdapter` port. The first real adapter speaks the OpenAI-compatible chat-completions API, so the Crows Nest LLM Gateway, a vLLM server or any compatible endpoint can be used without core changes.
+
+- The model answers in a JSON reply protocol (`plan`, `tool_call`, `load_skill`, `final`). Replies are validated strictly per kind before the loop sees them; invalid replies fail the call after one bounded repair attempt, and the task fails closed. Valid tool calls still pass through the policy gate.
+- Trusted instructions are sent as the system message; untrusted content is sent as delimited data blocks.
+- Endpoints and parameters come only from operator configuration. Redirects are not followed and nothing in a reply can select an endpoint.
+- Each agent is pinned to one `ModelRef`; the provider-reported model is checked against the expected upstream model.
+- Provider token usage is recorded per call, or explicitly marked as estimated when missing.
+- The adapter runs in the runtime process. Isolated workers have no network.
+
 ## Configuration hierarchy
 Global mandatory policy → deployment/Crows Nest policy → speciality → approved definition → task. More specific layers may narrow rights or customise behaviour within authorised bounds. Snapshot effective configuration, record provenance, enforce current revocations and security policy during resumed work. Runtime extensions installed by authorised maintainers only.
 

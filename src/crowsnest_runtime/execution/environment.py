@@ -6,6 +6,7 @@ import os
 from typing import Any
 
 from ..core.ports import EnvironmentRequest, ToolProvider
+from .files import WorkspaceFiles
 from .spec import ExecutionBackend, Mount, ResourceLimits, WorkerHandle, WorkerSpec
 from .terminal import TerminalTool
 from .workspace import TaskWorkspace, WorkspaceManager
@@ -116,4 +117,7 @@ class ContainerEnvironmentProvider:
         terminal = TerminalTool(
             self._backend, handle, default_timeout_s=self._timeout, max_output=self._max_output
         )
-        return ContainerEnvironment(self._backend, self._workspaces, handle, ws, [terminal], spec)
+        files = WorkspaceFiles(spec.mounts)
+        return ContainerEnvironment(
+            self._backend, self._workspaces, handle, ws, [terminal, files], spec
+        )
