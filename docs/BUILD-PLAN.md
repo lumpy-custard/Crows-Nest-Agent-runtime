@@ -1,0 +1,54 @@
+# Initial build scope and delivery plan
+
+Status: Proposed sequencing; no implementation or repository changes authorised by this draft.
+
+| Phase | Build scope | Exit gate |
+|---|---|---|
+| 0 — Contracts and boundaries | Confirm existing Backbone interfaces, local model adapter, deployment hardware, ADR numbering, policy/approval contract and repository conventions. Establish README, changelog, test harness. | Versioned schemas and adapter contracts reviewed; Engineering untouched. |
+| 1 — Standalone vertical slice | Universal core, task/result schemas, registry, fixed-model adapter, local fake tools, standard loop, structured event sink. | A mock specialist completes a task independently with reproducible tests. |
+| 2 — Secure execution | Policy inheritance, dynamic discovery, tool/skill scope, isolated workers and terminals, credential broker interface, scoped workspaces. | Denied calls never reach service; isolation, injection and credential leakage tests pass. |
+| 3 — Durable execution and scheduling | Checkpoints, action ledger, recovery, queue priority, director resource reservation, budgets, pause/resume, failure reports, cancellation and conflicts. | Crash tests at tool boundaries; no duplicate effects in supported scenarios; uncertain outcomes escalate; priority contention tested. |
+| 4 — Validation and governance | Validator role, deterministic tests, bounded correction routing, risk gates, human approvals, definition proposals, evaluation and activation workflow. | Failed validation cannot silently pass; no high-risk effects before approval; definition changes require evaluation and approval. |
+| 5 — Crows Nest integration | Backbone task/event adapter, Penny/Ava delegation and human requests, Librarian/Brain retrieval and proposals, Vault-mediated API/MCP access. | Controlled end-to-end delegation, recovery, correction, escalation and cancellation; no changes to existing Engineering service. |
+| 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
+
+
+## Background and system context
+Crows Nest is a locally oriented, modular assistant and automation platform. Its intended purpose is to coordinate human requests and specialist services without requiring users to interact with each service separately. It uses an event-driven coordination layer. The generic agent runtime proposed here is a new reusable execution engine, not a replacement for the entire platform. It must work independently of Crows Nest as well as within it.
+
+### Component glossary and boundaries
+| Component | Role in the proposed system | Boundary |
+|---|---|---|
+| Penny | Human-facing director agent for the operator | Delegates, prioritises and handles approvals and escalations; does not execute all delegated work itself. |
+| Ava | Human-facing director agent for staff | Same orchestration pattern, subject to its own permissions. |
+| Backbone | Coordination layer for events, workers and traceability | Crows Nest integration adapter; not a dependency of the standalone core. |
+| Generic runtime | Shared agent execution engine | Runs a standard lifecycle for directors, specialists and validation roles with different configurations. |
+| Execution service | Independent host for delegated assignments | Owns task state, scheduling, recovery and worker lifecycle. |
+| Specialist agent | Configured role with tools, skills and permissions | Runs on demand in isolated short-lived environments; no direct human contact. |
+| Validation agent | Independent review role | Reviews results and routes corrections through Backbone, within existing scope and limits. |
+| Librarian | Knowledge retrieval and context assembly service | Mediates retrieval; no client personally identifiable information in Librarian. |
+| Brain | Durable institutional knowledge | Receives controlled memory proposals; not a private memory store for individual specialists. |
+| Vault | Credential storage boundary | Credentials are handled by authorised adapters, not exposed to agents. |
+| MCP | Model Context Protocol, an interface for discovering and invoking tools | Discovery does not imply authority to execute; API integrations may also be used. |
+| Engineering | Separate existing Crows Nest service | Explicitly excluded from migration, modification and integration in this build. |
+
+These descriptions express the intended architectural roles, not a verified inventory of deployed services. Existing interfaces, availability and permission contracts must be confirmed before integration. Local deployment is the initial assumption; exact hardware and model choices remain open.
+
+### Example end-to-end assignment
+A human asks Penny for a research summary. Penny submits a structured task contract through Backbone to the independent execution service. The scheduler assigns an isolated worker running the generic core. The worker discovers relevant authorised tools and skills, retrieves permitted context and records checkpoints and events. It produces a structured result; automated checks or independent review are applied according to risk. The validator can return deficiencies directly through the coordination layer for bounded corrections. Penny receives the completed result or a failure report and communicates with the human. Any durable knowledge is proposed through the controlled memory path, not written directly by the worker. The worker environment is destroyed after completion; authorised outputs and durable execution records remain according to retention policy.
+
+### Terms used throughout
+An **agent definition** is a versioned configuration, whereas an **instance** is a particular execution of that definition. A **skill** describes how to perform work; a **tool** provides an executable capability; a **runtime extension** changes the engine and is controlled by maintainers. A **checkpoint** is durable execution state, not a guarantee that an external action can be replayed safely. An **adapter** translates between the runtime's interfaces and a particular external service. An **ADR** (Architecture Decision Record) records a significant decision, its context and consequences; a **PRD** (Product Requirements Document) defines what the product must achieve. A release gate is a set of conditions that must be met before advancing or deploying.
+
+
+## Initial pilot slice
+Start with a read-only research or synthetic reconciliation assignment, using non-sensitive data and mock or scoped read-only tools. Demonstrate a temporary specialist and an approved permanent definition, forced restart, independent correction, priority change and human clarification. Only expand to real writes after service-specific authorisation and side-effect tests.
+
+## Deferred / excluded
+Existing Engineering service integration or modifications; autonomous recursive delegation; event/scheduled production invocation; dynamic director-driven model selection; uncontrolled permanent agent evolution; automatic Brain writes; production dashboards beyond initial inspection interface. Future capabilities must have explicit policy gates and tests before enablement.
+
+## Open decisions before production
+Language and packaging, durable store, queue implementation, container backend and host OS; current Backbone schemas and integration compatibility; local models and hardware budgets; risk classification and approval ownership; exact retention/redaction policies; tool idempotency support; Brain promotion workflow; quantitative performance thresholds. No effort estimates are asserted without repository and infrastructure inspection.
+
+## Definition of done
+Tests and evaluations passing; documented behaviour and failure modes; ADRs for significant changes; README and changelog updated; deployment/recovery instructions; no secrets in artefacts/logs; reviewed permission and approval boundaries; evidence attached to release review. No merge or deployment is implied by this plan.

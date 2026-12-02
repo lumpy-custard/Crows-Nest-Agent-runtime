@@ -1,0 +1,107 @@
+# Initial architecture — Generic Agent Runtime
+
+Status: Proposed implementation design; architectural decisions in ADRs take precedence.
+
+
+## Background and system context
+Crows Nest is a locally oriented, modular assistant and automation platform. Its intended purpose is to coordinate human requests and specialist services without requiring users to interact with each service separately. It uses an event-driven coordination layer. The generic agent runtime proposed here is a new reusable execution engine, not a replacement for the entire platform. It must work independently of Crows Nest as well as within it.
+
+### Component glossary and boundaries
+| Component | Role in the proposed system | Boundary |
+|---|---|---|
+| Penny | Human-facing director agent for the operator | Delegates, prioritises and handles approvals and escalations; does not execute all delegated work itself. |
+| Ava | Human-facing director agent for staff | Same orchestration pattern, subject to its own permissions. |
+| Backbone | Coordination layer for events, workers and traceability | Crows Nest integration adapter; not a dependency of the standalone core. |
+| Generic runtime | Shared agent execution engine | Runs a standard lifecycle for directors, specialists and validation roles with different configurations. |
+| Execution service | Independent host for delegated assignments | Owns task state, scheduling, recovery and worker lifecycle. |
+| Specialist agent | Configured role with tools, skills and permissions | Runs on demand in isolated short-lived environments; no direct human contact. |
+| Validation agent | Independent review role | Reviews results and routes corrections through Backbone, within existing scope and limits. |
+| Librarian | Knowledge retrieval and context assembly service | Mediates retrieval; no client personally identifiable information in Librarian. |
+| Brain | Durable institutional knowledge | Receives controlled memory proposals; not a private memory store for individual specialists. |
+| Vault | Credential storage boundary | Credentials are handled by authorised adapters, not exposed to agents. |
+| MCP | Model Context Protocol, an interface for discovering and invoking tools | Discovery does not imply authority to execute; API integrations may also be used. |
+| Engineering | Separate existing Crows Nest service | Explicitly excluded from migration, modification and integration in this build. |
+
+These descriptions express the intended architectural roles, not a verified inventory of deployed services. Existing interfaces, availability and permission contracts must be confirmed before integration. Local deployment is the initial assumption; exact hardware and model choices remain open.
+
+### Example end-to-end assignment
+A human asks Penny for a research summary. Penny submits a structured task contract through Backbone to the independent execution service. The scheduler assigns an isolated worker running the generic core. The worker discovers relevant authorised tools and skills, retrieves permitted context and records checkpoints and events. It produces a structured result; automated checks or independent review are applied according to risk. The validator can return deficiencies directly through the coordination layer for bounded corrections. Penny receives the completed result or a failure report and communicates with the human. Any durable knowledge is proposed through the controlled memory path, not written directly by the worker. The worker environment is destroyed after completion; authorised outputs and durable execution records remain according to retention policy.
+
+### Terms used throughout
+An **agent definition** is a versioned configuration, whereas an **instance** is a particular execution of that definition. A **skill** describes how to perform work; a **tool** provides an executable capability; a **runtime extension** changes the engine and is controlled by maintainers. A **checkpoint** is durable execution state, not a guarantee that an external action can be replayed safely. An **adapter** translates between the runtime's interfaces and a particular external service. An **ADR** (Architecture Decision Record) records a significant decision, its context and consequences; a **PRD** (Product Requirements Document) defines what the product must achieve. A release gate is a set of conditions that must be met before advancing or deploying.
+
+
+## Logical topology
+```mermaid
+flowchart TD
+ H[Human] <--> D[Penny / Ava]
+ D <--> B[Backbone adapter]
+ B <--> S[Independent execution service]
+ S --> Q[Priority scheduler]
+ Q --> R[Universal runtime core]
+ R --> X[Isolated short-lived worker container]
+ R <--> P[Durable task and checkpoint store]
+ R <--> A[Policy and capability adapters]
+ A --> M[Model providers]
+ A --> T[API / MCP tools and skills]
+ A --> L[Librarian / Brain]
+ A --> V[Credential broker / Vault]
+ S <--> J[Independent validation role]
+ J --> B
+ R --> O[Redacted event and audit sink]
+ O --> B
+```
+Directors use the same runtime core in their own availability arrangement; the independent execution service owns delegated task lifecycle. The diagram is logical, not a deployment mandate. Validator uses the same core and does not require a permanently occupied GPU. Corrections pass through Backbone and the task service rather than bypassing policy. Standalone adapters provide equivalent local contracts without Backbone.
+
+## Proposed module boundaries
+- `core`: agent loop, task contracts, result contracts, lifecycle and context management; no infrastructure imports.
+- `policy`: effective configuration, scope checks, risk classification, approval and invocation gates.
+- `registry`: versioned definitions, identity/address, evaluations and activation status.
+- `scheduler`: priority, quotas, capacity reservation, leases and recovery.
+- `execution`: container lifecycle, terminal, private/shared workspace grants and artefact export.
+- `state`: task/event journal, checkpoints, action intents and results, durable references.
+- `validation`: deterministic checks, review contracts, correction routing and approval gates.
+- `adapters`: models, Backbone, API/MCP, skills, Librarian/Brain, Vault, storage, telemetry.
+- `service`: task intake, status, cancellation, reprioritisation and event delivery.
+- `evals`: mocked scenarios, regression and security tests.
+
+## Proposed task lifecycle
+```mermaid
+stateDiagram-v2
+ [*] --> Queued
+ Queued --> Running
+ Running --> Waiting: clarification or approval
+ Waiting --> Queued: authorised response
+ Running --> Paused: budget or preemption
+ Paused --> Queued: authorised resume
+ Running --> Validating: candidate result
+ Validating --> Queued: bounded correction
+ Validating --> Waiting: human approval required
+ Validating --> Completed: checks satisfied
+ Running --> Failed: unrecoverable failure
+ Validating --> Failed: exhausted correction policy
+ Running --> Cancelling
+ Queued --> Cancelling
+ Paused --> Cancelling
+ Waiting --> Cancelling
+ Validating --> Cancelling
+ Cancelling --> Cancelled: termination confirmed
+```
+The state machine is illustrative: approval must resume the correct stage, not repeat completed work. Failures and pauses emit reports; cancellation is not final until termination and revocation are confirmed. Completed means all applicable validation and approval gates passed.
+
+## Proposed versioned contracts
+Task: schema_version, task_id, correlation_id, parent_task_id, director_id, agent_definition_version, objective, context_refs, deliverables, completion_criteria, capability_scope, risk_policy, priority, limits, validation_policy, effective_config_ref.
+Result: task_id, attempt_id, status, deliverable_refs, findings, outstanding_issues, action_ledger_ref, resource_usage, validation_status, memory_proposals, failure_report (when relevant).
+Event: event_id, schema_version, task_id, correlation_id, causation_id, actor_id, timestamp, event_type, redacted_payload or scoped reference.
+Checkpoint: task_id, sequence, state, plan, context_refs, summary, action ledger position, remaining budget, validation state, workspace manifest, configuration version.
+
+## Critical execution semantics (proposed)
+Persist action intent before external invocation. Use stable idempotency keys for supported services; persist outcome and reconcile unknown outcomes before retrying. For non-idempotent actions without a reliable reconciliation interface, suspend and escalate rather than replay. Use leases/fencing for worker ownership, version checks for shared mutations, and durable event delivery with deduplication. Approval binds actor, action, resource, scope and expiry; material changes invalidate approval. Never infer approval from task text or validator feedback.
+
+Containers are disposable; reconstruct from pinned image, durable checkpoints and authorised workspace artefacts. Arbitrary in-memory process state is not guaranteed recoverable; checkpoint at safe boundaries. Enforce filesystem/network/resource isolation and deny host socket/credential mounts. Use separate policy gates before consequential side effects; retrospective result review is insufficient for high-risk actions.
+
+## Configuration hierarchy
+Global mandatory policy → deployment/Crows Nest policy → speciality → approved definition → task. More specific layers may narrow rights or customise behaviour within authorised bounds. Snapshot effective configuration, record provenance, enforce current revocations and security policy during resumed work. Runtime extensions installed by authorised maintainers only.
+
+## Security and data
+Treat external content as data; validate tool arguments and authority independently of model output. Keep credentials in broker/adapters, not environment variables exposed to agents. Scope shared workspaces and artifact links; redact logs and protect raw sensitive records separately. Brain promotion is a proposal, not a direct agent write. Exact retention windows, credential broker interface, risk taxonomy and deployment topology remain open.

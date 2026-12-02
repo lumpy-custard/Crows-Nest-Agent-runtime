@@ -1,0 +1,69 @@
+# Architecture decision register
+
+## Background and system context
+Crows Nest is a locally oriented, modular assistant and automation platform. Its intended purpose is to coordinate human requests and specialist services without requiring users to interact with each service separately. It uses an event-driven coordination layer. The generic agent runtime proposed here is a new reusable execution engine, not a replacement for the entire platform. It must work independently of Crows Nest as well as within it.
+
+### Component glossary and boundaries
+| Component | Role in the proposed system | Boundary |
+|---|---|---|
+| Penny | Human-facing director agent for the operator | Delegates, prioritises and handles approvals and escalations; does not execute all delegated work itself. |
+| Ava | Human-facing director agent for staff | Same orchestration pattern, subject to its own permissions. |
+| Backbone | Coordination layer for events, workers and traceability | Crows Nest integration adapter; not a dependency of the standalone core. |
+| Generic runtime | Shared agent execution engine | Runs a standard lifecycle for directors, specialists and validation roles with different configurations. |
+| Execution service | Independent host for delegated assignments | Owns task state, scheduling, recovery and worker lifecycle. |
+| Specialist agent | Configured role with tools, skills and permissions | Runs on demand in isolated short-lived environments; no direct human contact. |
+| Validation agent | Independent review role | Reviews results and routes corrections through Backbone, within existing scope and limits. |
+| Librarian | Knowledge retrieval and context assembly service | Mediates retrieval; no client personally identifiable information in Librarian. |
+| Brain | Durable institutional knowledge | Receives controlled memory proposals; not a private memory store for individual specialists. |
+| Vault | Credential storage boundary | Credentials are handled by authorised adapters, not exposed to agents. |
+| MCP | Model Context Protocol, an interface for discovering and invoking tools | Discovery does not imply authority to execute; API integrations may also be used. |
+| Engineering | Separate existing Crows Nest service | Explicitly excluded from migration, modification and integration in this build. |
+
+These descriptions express the intended architectural roles, not a verified inventory of deployed services. Existing interfaces, availability and permission contracts must be confirmed before integration. Local deployment is the initial assumption; exact hardware and model choices remain open.
+
+### Example end-to-end assignment
+A human asks Penny for a research summary. Penny submits a structured task contract through Backbone to the independent execution service. The scheduler assigns an isolated worker running the generic core. The worker discovers relevant authorised tools and skills, retrieves permitted context and records checkpoints and events. It produces a structured result; automated checks or independent review are applied according to risk. The validator can return deficiencies directly through the coordination layer for bounded corrections. Penny receives the completed result or a failure report and communicates with the human. Any durable knowledge is proposed through the controlled memory path, not written directly by the worker. The worker environment is destroyed after completion; authorised outputs and durable execution records remain according to retention policy.
+
+### Terms used throughout
+An **agent definition** is a versioned configuration, whereas an **instance** is a particular execution of that definition. A **skill** describes how to perform work; a **tool** provides an executable capability; a **runtime extension** changes the engine and is controlled by maintainers. A **checkpoint** is durable execution state, not a guarantee that an external action can be replayed safely. An **adapter** translates between the runtime's interfaces and a particular external service. An **ADR** (Architecture Decision Record) records a significant decision, its context and consequences; a **PRD** (Product Requirements Document) defines what the product must achieve. A release gate is a set of conditions that must be met before advancing or deploying.
+
+
+
+Date: 2026-12-02. All entries reflect the design conversation; formal repository acceptance and numbering remain pending. Each numbered entry is a draft ADR, with context, decision and consequence. Numbers are provisional and local to this package.
+
+| ADR | Context / question | Agreed decision | Consequence / trade-off |
+|---|---|---|---|
+| 01 | Separate or shared engines | Universal core for directors and specialists | Shared maintenance; role separation by policy. |
+| 02 | Execution placement | Independent specialist execution service | Director restart must not terminate delegated tasks. |
+| 03 | Recursive delegation | Director-only initially; configurable recursion later | Limits fan-out; future depth and budget controls needed. |
+| 04 | Agent definitions | Permanent specialists and temporary instances; Penny may propose specialists | Registry and dynamic assembly both required. |
+| 05 | Definition governance | Human approval for permanent creation, modification and activation | Versioning and approval workflow required. |
+| 06 | Model selection | Fixed approved model initially; future configurable selection by policy/directors | Provider-neutral interface; no initial model switching authority. |
+| 07 | Memory | Central Brain via Librarian; task-local context; memory proposals | Avoid fragmented knowledge; controlled promotion and retrieval. |
+| 08 | Validation | Risk-based checks and independent always-available validator | Direct bounded corrections through Backbone; high-risk human approval. |
+| 09 | Failure handling | Configurable limits; checkpoint, pause and escalate with failure report | Avoid runaway workloads; resume authority needed. |
+| 10 | Compute scheduling | Dynamic priority queue and protected director responsiveness | Resource contention management required. |
+| 11 | Tools | Dynamic discovery initially unrestricted; speciality restrictions configurable; usage independently authorised | Discovery never grants execution rights. |
+| 12 | Skills | Same discovery model as tools; load on demand; versioned | No permission expansion by skill loading. |
+| 13 | Planning | Adaptive structured planning; mandatory where configured | Plans and revisions visible via events. |
+| 14 | Recovery | Durable checkpointing and safe resume | Prevent repeated side effects; external persistence. |
+| 15 | Human interface | Penny and Ava exclusively human-facing | Clarification/approval routed through directors. |
+| 16 | Workspaces | Private and authorised shared workspaces; dedicated terminal | Isolation with controlled collaboration. |
+| 17 | Execution isolation | Short-lived isolated containers/workspaces | Destroy after task; durable external artefacts/checkpoints. |
+| 18 | Side effects | Configurable read/prepare/modify/execute and approval gates | Enforcement outside model and at service boundary. |
+| 19 | Portability | Standalone dependency-independent core; interchangeable adapters | More interface design; no hard Backbone dependency. |
+| 20 | Observability | Comprehensive structured logging; configurable detail, redaction and retention | Auditability with storage/privacy overhead. |
+| 21 | Execution loop | One standard core loop; configurable specialist stages | Predictable lifecycle without specialist engine forks. |
+| 22 | Context | Automatic compaction and external history | Preserve constraints and retrieve evidence as required. |
+| 23 | Invocation | Director-only initially; event and scheduled interfaces later enabled by configuration | Proactive execution disabled at launch. |
+| 24 | Contracts | Mandatory structured task and result schemas | Machine-readable coordination and acceptance. |
+| 25 | Trust | Mandatory trust boundaries; external content untrusted | Policy cannot be overridden by content or agent. |
+| 26 | Lifecycle | Persistent identity, on-demand default, configurable always-on availability | Registered specialists need not occupy compute. |
+| 27 | Concurrency | Parallel reads; version checks/locks for writes; safe retry/escalation | Services retain integrity responsibility. |
+| 28 | Extensibility | Stable core with modular runtime extension interfaces | Agents cannot install infrastructure extensions. |
+| 29 | Configuration | Hierarchical, versioned inheritance; lower levels cannot override mandatory rules | Record effective policy; existing Engineering excluded. |
+| 30 | Evaluation | Mandatory evaluations before permanent activation plus human approval | Regression and security checks required. |
+| 31 | Credentials | Outside agent environment via API/MCP/directors and Vault | Agents receive capabilities, not persistent secrets. |
+| 32 | Cancellation | Graceful default, immediate termination and supported rollback | No assumed reversibility; report completed effects. |
+| 33 | Communication | Continuous audit, milestone notifications and immediate exceptions | Director context protected from routine noise. |
+| 34 | Documentation | Mandatory ADRs for significant architecture; standard README/changelog | Maintain traceability and update docs with changes. |
