@@ -31,3 +31,4 @@ ADR-08 (validation), ADR-15 (human interface), ADR-18 (side effects) and ADR-30 
 - Tasks in reviewing risk classes cost an extra model call per review and need a validator definition deployed.
 - Approval latency is human latency. Tasks wait paused, holding no worker.
 - The schema subset is deliberately small. Richer checks belong in a validator or a dedicated tool.
+- Approvals do not expire yet: an approved call runs on the next resume, after policy is re-checked. Expiry, and approval by a director over Backbone, come with Phase 5.
