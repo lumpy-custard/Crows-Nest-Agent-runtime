@@ -36,3 +36,18 @@ execution:
 # secrets through the broker; agents and workers never see them.
 credentials: {}
 #   asana: CROWSNEST_ASANA_TOKEN
+
+# Where the CLI stores results and event logs, relative to this file.
+results_dir: ../var/results
+
+# Approved model endpoints (OpenAI-compatible chat completions). Agents pin a
+# model by ref; only operators can change endpoints. Example:
+models: []
+#  - ref: {provider: crowsnest-gateway, name: quark-reconciliation}
+#    base_url: http://llm-gateway:8000/v1
+#    expected_upstream_model: Qwen/Qwen3-8B
+#    timeout_seconds: 120
+#    max_output_tokens: 2048
+#    temperature: 0.7
+#    extra_body: {chat_template_kwargs: {enable_thinking: false}, top_p: 0.8, top_k: 20}
+#    api_key_credential: null      # or a credential id from `credentials:`

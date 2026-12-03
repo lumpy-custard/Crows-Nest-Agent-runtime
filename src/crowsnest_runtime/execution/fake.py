@@ -17,6 +17,7 @@ class FakeBackend:
         self._fail_start = fail_start
         self.started: list[WorkerSpec] = []
         self.commands: list[list[str]] = []
+        self.stdins: list[str | None] = []
         self.destroyed: list[str] = []
         self._live: set[str] = set()
 
@@ -29,11 +30,18 @@ class FakeBackend:
         return WorkerHandle(worker_id=worker_id, name=spec.name)
 
     def exec(
-        self, handle: WorkerHandle, argv: list[str], *, timeout_s: float, max_output: int
+        self,
+        handle: WorkerHandle,
+        argv: list[str],
+        *,
+        timeout_s: float,
+        max_output: int,
+        stdin: str | None = None,
     ) -> ExecResult:
         if handle.worker_id not in self._live:
             raise BackendError("worker is not running")
         self.commands.append(list(argv))
+        self.stdins.append(stdin)
         return self._handler(list(argv))
 
     def destroy(self, handle: WorkerHandle) -> None:

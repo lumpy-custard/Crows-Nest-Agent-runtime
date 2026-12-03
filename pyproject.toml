@@ -12,6 +12,9 @@ dependencies = [
   "PyYAML>=6,<7",
 ]
 
+[project.scripts]
+crowsnest-runtime = "crowsnest_runtime.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "ruff>=0.6,<1"]
 

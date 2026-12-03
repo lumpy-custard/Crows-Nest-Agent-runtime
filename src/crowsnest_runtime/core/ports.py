@@ -68,6 +68,19 @@ class ModelRequest(_Port):
     stage: Literal["plan", "act"] = "act"
 
 
+class TokenUsage(_Port):
+    """Token consumption for one model call.
+
+    ``source`` is ``provider`` when the upstream reported it and ``estimated``
+    when it did not, so budgets stay enforceable and the gap stays visible.
+    """
+
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+    source: Literal["provider", "estimated"] = "provider"
+
+
 class ModelResponse(_Port):
     """One structured model turn.
 
@@ -85,6 +98,9 @@ class ModelResponse(_Port):
     deliverables: dict[str, Any] = Field(default_factory=dict)
     findings: tuple[str, ...] = ()
     tokens_used: int = Field(default=0, ge=0)
+    usage: TokenUsage | None = None
+    # Model identity reported by the provider, when it reports one.
+    provider_model: str | None = None
 
 
 @runtime_checkable

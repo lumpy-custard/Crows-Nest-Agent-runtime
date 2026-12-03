@@ -28,7 +28,7 @@ from crowsnest_runtime import (
 from crowsnest_runtime.adapters.models import FixedModelRouter, ScriptedModel
 from crowsnest_runtime.adapters.sinks import InMemoryEventSink
 from crowsnest_runtime.core.contracts import ActionOutcome
-from crowsnest_runtime.core.ports import ContextItem, ModelRef, Role
+from crowsnest_runtime.core.ports import ContextItem, ModelRef, Role, ToolSpec
 
 
 def test_mock_specialist_completes_task(build, sink, catalogue):
@@ -311,3 +311,61 @@ def test_secrets_are_redacted_from_events(build, sink):
     runtime.run(make_contract())
     dumped = "".join(e.model_dump_json() for e in sink.events)
     assert "abcdefghijklmnop" not in dumped
+
+
+def test_failed_tool_output_reaches_model_as_untrusted_diagnostics(registry, sink):
+    from crowsnest_runtime.adapters.tools import LocalToolCatalogue
+    from crowsnest_runtime.core.ports import ToolResult
+
+    class Failing(LocalToolCatalogue):
+        def invoke(self, name, arguments, key):
+            return ToolResult(ok=False, error="exit code 2", output={"stderr": "SyntaxError"})
+
+    cat = Failing()
+    cat.register(ToolSpec(name="search"), lambda a: None)
+
+    model = ScriptedModel([plan(), call("search", query="q"), final(summary="x")])
+    rt = AgentRuntime(
+        registry=registry, models=FixedModelRouter({MODEL: model}), tools=[cat], events=sink
+    )
+    rt.run(make_contract())
+    last = model.requests[-1].messages[-1]
+    assert last.role is Role.TOOL and not last.trusted
+    assert "SyntaxError" in last.content
+
+
+def test_identical_failing_calls_warn_then_pause(registry, sink):
+    from crowsnest_runtime.adapters.tools import LocalToolCatalogue
+
+    cat = LocalToolCatalogue()
+
+    def boom(args):
+        raise RuntimeError("same error")
+
+    cat.register(ToolSpec(name="search"), boom)
+    model = ScriptedModel([plan()] + [call("search", query="q")] * 4)
+    rt = AgentRuntime(
+        registry=registry, models=FixedModelRouter({MODEL: model}), tools=[cat], events=sink
+    )
+    result = rt.run(make_contract())
+    assert result.status is TaskStatus.PAUSED
+    assert result.failure_report.reason == "no_progress"
+    assert len(cat.invocations) == 3
+    assert sink.types().count("progress.warning") == 1
+    notice = [m for m in model.requests[-1].messages if "notice" in m.content]
+    assert notice and notice[0].trusted
+
+
+def test_varied_failures_do_not_trip_the_guard(registry, sink):
+    from crowsnest_runtime.adapters.tools import LocalToolCatalogue
+
+    cat = LocalToolCatalogue()
+    cat.register(ToolSpec(name="search"), lambda a: (_ for _ in ()).throw(RuntimeError("x")))
+    script = [plan()] + [call("search", query=str(i)) for i in range(4)] + [final(summary="s")]
+    rt = AgentRuntime(
+        registry=registry,
+        models=FixedModelRouter({MODEL: ScriptedModel(script)}),
+        tools=[cat],
+        events=sink,
+    )
+    assert rt.run(make_contract()).status is TaskStatus.COMPLETED

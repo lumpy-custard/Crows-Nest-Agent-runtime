@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0] — Unreleased — Real LLM integration (standalone increment)
+### Added
+- `OpenAICompatibleModelAdapter`: chat-completions adapter with a strict JSON reply protocol for `plan`, `tool_call`, `load_skill` and `final`; one bounded format-repair retry; typed errors for connection failures, timeouts, HTTP errors, malformed or truncated replies and identity mismatches.
+- Model pinning with upstream identity checks; provider-reported token usage (or explicitly estimated usage) on every `model.responded` event.
+- Operator-only endpoints from YAML (`models:`); redirects never followed; reserved request fields protected; optional bearer token from the credential broker, scrubbed from errors.
+- Standalone CLI: `crowsnest-runtime agents | validate [--check-models] | run | show`.
+- `terminal.python` tool (code on stdin) and host-side `workspace.list`, `workspace.read`, `output.write` tools confined to the task's mounts.
+- No-progress guard: identical failing tool calls warn, then pause with `no_progress`.
+- Live reconciliation example (`examples/live-reconciliation/`, synthetic data) and opt-in live acceptance test.
+- ADR-37.
+### Fixed
+- Failed tool calls now return their diagnostic output (e.g. stderr) to the agent as untrusted data.
+- Event redaction no longer hides token counters such as `prompt_tokens` or `tokens`.
+### Verified
+- Live acceptance passed with Qwen3-8B in thinking mode via the LLM Gateway (1 of 3 runs; the failures were caught by the independent check). See ADR-37.
+
 ## [0.2.0] — Unreleased — Phase 2 secure execution
 ### Added
 - Isolated per-task Docker workers (ADR-36): non-root, read-only root filesystem, all capabilities dropped, `no-new-privileges`, no network, CPU/memory/PID limits, SELinux-aware mounts. Hardening is fixed in code.

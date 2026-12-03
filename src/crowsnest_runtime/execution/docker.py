@@ -79,16 +79,24 @@ class DockerBackend(ExecutionBackend):
         return WorkerHandle(worker_id=proc.stdout.strip(), name=spec.name)
 
     def exec(
-        self, handle: WorkerHandle, argv: list[str], *, timeout_s: float, max_output: int
+        self,
+        handle: WorkerHandle,
+        argv: list[str],
+        *,
+        timeout_s: float,
+        max_output: int,
+        stdin: str | None = None,
     ) -> ExecResult:
         # ``timeout`` inside the container stops the command; the outer timeout
         # is a backstop in case the daemon hangs.
         inner = ["timeout", "--signal=KILL", f"{max(1, int(timeout_s))}", *argv]
         try:
+            interactive = ["--interactive"] if stdin is not None else []
             proc = self._run(
-                [self._docker, "exec", handle.worker_id, *inner],
+                [self._docker, "exec", *interactive, handle.worker_id, *inner],
                 capture_output=True,
                 text=True,
+                input=stdin,
                 timeout=timeout_s + 15,
                 check=False,
             )

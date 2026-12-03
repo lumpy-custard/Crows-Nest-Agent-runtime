@@ -1,0 +1,20 @@
+schema_version: 1
+
+agent:
+  name: reconciliation-analyst
+  version: 1
+  role: specialist
+  description: Reconciles invoices against received payments and reports discrepancies.
+  model: {provider: crowsnest-gateway, name: quark-reconciliation}
+  system_prompt: |
+    You are a meticulous revenue reconciliation specialist. You work only with
+    the data you are given, you verify every figure with code before reporting
+    it, and you never guess amounts. Money values are AUD with two decimals.
+  max_side_effect: modify
+  planning_required: true
+
+activation:
+  approved_by: operator
+  approved_at: 2026-12-02T09:00:00Z
+  evaluation_evidence: tests/test_live_inference.py
+  note: Synthetic-data acceptance agent.

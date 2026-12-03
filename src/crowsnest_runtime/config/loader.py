@@ -20,6 +20,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from ..adapters.openai_compat import OpenAICompatibleConfig
 from ..core.contracts import SideEffect, SideEffectLevel, TaskContract
 from ..execution.spec import ResourceLimits
 from ..policy.gate import GlobalPolicy
@@ -57,6 +58,15 @@ class ExecutionConfig(_Strict):
     limits: ResourceLimits = ResourceLimits()
 
 
+class ModelEntry(OpenAICompatibleConfig):
+    """One approved model endpoint. Agents select it by ``ref`` (provider + name + version)."""
+
+    type: Literal["openai_compatible"] = "openai_compatible"
+
+    def adapter_config(self) -> OpenAICompatibleConfig:
+        return OpenAICompatibleConfig(**self.model_dump(exclude={"type"}))
+
+
 class RuntimeConfig(_Strict):
     schema_version: int = CONFIG_SCHEMA_VERSION
     policy: PolicyConfig = PolicyConfig()
@@ -67,6 +77,18 @@ class RuntimeConfig(_Strict):
     # Credential id -> name of an environment variable of the runtime process.
     # Values are never written in config files. Replaced by Vault in Crows Nest.
     credentials: dict[str, str] = Field(default_factory=dict)
+    models: list[ModelEntry] = Field(default_factory=list)
+    # Where the CLI stores results and event logs, relative to this file.
+    results_dir: str = "../var/results"
+
+    @field_validator("models")
+    @classmethod
+    def _unique_refs(cls, v: list[ModelEntry]) -> list[ModelEntry]:
+        refs = [str(m.ref) for m in v]
+        dupes = sorted({r for r in refs if refs.count(r) > 1})
+        if dupes:
+            raise ValueError(f"model refs must be unique: {dupes}")
+        return v
 
     @field_validator("credentials")
     @classmethod
@@ -216,6 +238,29 @@ class LoadedConfig(BaseModel):
             command_timeout_s=ex.command_timeout_seconds,
             max_output=ex.max_output_chars,
         )
+
+    def build_model_router(self, broker=None):
+        """Router over the configured endpoints; each agent can only reach its pinned model."""
+        from ..adapters.models import FixedModelRouter
+        from ..adapters.openai_compat import OpenAICompatibleModelAdapter
+
+        if broker is None and any(m.api_key_credential for m in self.runtime.models):
+            broker = self.build_credential_broker()
+        return FixedModelRouter(
+            {
+                m.ref: OpenAICompatibleModelAdapter(m.adapter_config(), broker=broker)
+                for m in self.runtime.models
+            }
+        )
+
+    def unserved_agents(self) -> list[str]:
+        """Active agents whose pinned model has no configured endpoint."""
+        served = {m.ref for m in self.runtime.models}
+        out = []
+        for entry in self.agents:
+            if entry.activation is not None and entry.agent.model not in served:
+                out.append(f"{entry.agent.name}@v{entry.agent.version} -> {entry.agent.model}")
+        return out
 
     def build_credential_broker(self):
         from ..adapters.credentials import EnvCredentialBroker

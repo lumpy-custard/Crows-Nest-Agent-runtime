@@ -147,3 +147,23 @@ def test_core_has_no_infrastructure_imports():
                 assert top in sys.stdlib_module_names or top in ALLOWED_THIRD_PARTY, (
                     f"{path.name} imports {name}"
                 )
+
+
+def test_redaction_keeps_token_counters():
+    out = redact(
+        {
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            "max_model_tokens": 5,
+            "tokens": 7,
+            "tokenizer": "qwen",
+            "token": "x",
+            "access_token": "x",
+            "refresh-token": "x",
+            "apiKey": "x",
+            "session_id": "x",
+        }
+    )
+    assert out["usage"] == {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+    assert out["max_model_tokens"] == 5 and out["tokens"] == 7 and out["tokenizer"] == "qwen"
+    for key in ("token", "access_token", "refresh-token", "apiKey", "session_id"):
+        assert out[key] == REDACTED, key

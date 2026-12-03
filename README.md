@@ -2,7 +2,7 @@
 
 A reusable, locally deployable agent execution engine for Crows Nest directors (Penny, Ava), specialists and validators. The core runs on its own; Crows Nest services are reached through replaceable adapters.
 
-**Status:** Phases 1–2 (standalone slice, secure execution) of the [build plan](docs/BUILD-PLAN.md). Not production-ready: no durable checkpoints, scheduler, independent validator, approval workflow or Crows Nest adapters yet.
+**Status:** Phases 1–2 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: no durable checkpoints, scheduler, independent validator, approval workflow or Crows Nest adapters yet.
 
 Start with the [design package](docs/README.md).
 
@@ -13,12 +13,14 @@ Start with the [design package](docs/README.md).
 | `src/crowsnest_runtime/policy` | Scope narrowing and tool authorisation, enforced outside the model. |
 | `src/crowsnest_runtime/registry` | Versioned agent definitions and their approval lifecycle. |
 | `src/crowsnest_runtime/validation` | Deterministic result checks. |
-| `src/crowsnest_runtime/adapters` | Standalone adapters: model router, scripted model, local tools, event sinks. |
+| `src/crowsnest_runtime/adapters` | Adapters: OpenAI-compatible model adapter, model router, scripted model, local tools, credentials, skills, event sinks. |
+| `src/crowsnest_runtime/cli.py` | Standalone command-line interface. |
 | `src/crowsnest_runtime/execution` | Isolated Docker workers, workspaces and the task terminal. |
 | `src/crowsnest_runtime/config` | YAML configuration loader. |
 | `config/` | Deployment settings (`runtime.yaml`), agent definitions (`agents/`) and skills (`skills/`). |
 | `docker/` | Worker image. |
 | `examples/tasks/` | Example task contracts. |
+| `examples/live-reconciliation/` | Live example: real LLM, Docker worker, synthetic revenue data. |
 
 ## Development
 ```bash
@@ -29,6 +31,22 @@ make lint
 make test-docker     # builds the worker image and runs real-container isolation tests
 ```
 
+## Command line
+```bash
+crowsnest-runtime agents   -c config/runtime.yaml          # list agents, models, endpoints
+crowsnest-runtime validate -c config/runtime.yaml --task examples/tasks/research-summary.yaml
+crowsnest-runtime validate -c examples/live-reconciliation/runtime.yaml --check-models
+crowsnest-runtime run  examples/live-reconciliation/task.yaml -c examples/live-reconciliation/runtime.yaml
+crowsnest-runtime show <task-id> -c examples/live-reconciliation/runtime.yaml --events
+```
+`run` stores `<task-id>.result.json` and `<task-id>.events.jsonl` under `results_dir`. Exit codes: 0 completed, 1 failed or invalid, 2 paused, 3 cancelled. (`python3 -m crowsnest_runtime` works without installing.)
+
+The live example needs the worker image (`make worker-image`), a reachable OpenAI-compatible endpoint, and the synthetic data copied into the shared workspace `revenue-recon-synthetic` under its `workspace_root`. The opt-in test does all of that in a temporary directory:
+```bash
+CROWSNEST_LIVE_LLM=1 python3 -m pytest -q tests/test_live_inference.py
+# another endpoint: CROWSNEST_LLM_BASE_URL=http://host:port/v1
+```
+
 ## Configuration
 All configuration is YAML and validated strictly: an unknown or misspelt key is an error.
 
@@ -37,6 +55,7 @@ All configuration is YAML and validated strictly: an unknown or misspelt key is 
 - `config/skills/<name>.yaml` holds one skill: versioned instructions an agent can load on demand. Skills never grant permissions.
 - `execution:` in `runtime.yaml` turns on Docker workers (`backend: docker`) and sets the image, workspace root and resource limits. Worker hardening cannot be configured off.
 - `credentials:` in `runtime.yaml` maps a credential id to the *name* of an environment variable. Secret values never go in config files.
+- `models:` in `runtime.yaml` lists approved OpenAI-compatible endpoints: `ref` (what agents pin), `base_url`, upstream `model`, `expected_upstream_model`, timeouts, `max_output_tokens`, sampling and `extra_body` provider parameters, an optional `api_key_credential` (a credential id, never a value), `on_missing_usage` and `max_format_retries`.
 - Task files (see `examples/tasks/`) hold a task contract as a director would submit it.
 
 Each layer can only narrow the one above: global policy → agent definition → task.
@@ -67,3 +86,5 @@ result = runtime.run(load_task("examples/tasks/research-summary.yaml"))
 - Workers run non-root with no capabilities, no network, a read-only root filesystem and no access to the container runtime socket, and are destroyed on every exit path; only `/out` survives.
 - Secrets reach tool adapters only and are scrubbed from tool output and errors; they never reach the model, events, results or workers.
 - Instructions injected through tool output, task text or skills cannot widen what the gate allows.
+- Model replies are validated strictly; malformed, truncated or wrong-model replies fail the task closed and never reach a tool. Endpoints come only from configuration and redirects are not followed.
+- Repeating the same failing tool call warns the agent, then pauses the task (`no_progress`).

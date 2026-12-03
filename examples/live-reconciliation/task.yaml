@@ -1,0 +1,52 @@
+schema_version: 1
+
+task:
+  director_id: penny
+  agent_definition: reconciliation-analyst
+  agent_definition_version: 1
+  objective: |
+    Reconcile the synthetic revenue dataset in the shared workspace
+    /shared/revenue-recon-synthetic (invoices.csv and payments.csv).
+
+    Matching rules:
+    - Total the payments for each invoice_id. Include invoices that have no
+      payments (received 0) and payments whose invoice_id has no invoice
+      (invoiced 0).
+    - difference = received - invoiced, rounded to cents.
+    - A discrepancy is any invoice_id where the difference is not zero, or
+      where more than one payment was received. Types: underpaid, overpaid,
+      unpaid (no payment), duplicate_payment (more than one payment),
+      unknown_invoice (payment without an invoice). Do not list invoices that
+      reconcile exactly.
+
+    Report the total invoiced, the total received and the net difference
+    (total received minus total invoiced). Calculate everything with code in
+    your terminal and report only figures your code printed. Save a short
+    Markdown report to /out/reconciliation_report.md, then return your
+    deliverables.
+  deliverables:
+    - name: reconciliation_summary
+      description: >
+        The summary object itself (not a file path): total_invoiced,
+        total_received, net_difference (numbers) and discrepancies, a list of
+        objects with invoice_id, type, invoiced_amount, received_amount and
+        difference.
+    - name: report_path
+      description: Path of the saved Markdown report.
+  completion_criteria:
+    - Totals and every discrepancy are computed from the data, not estimated.
+    - Every reported figure appears in the output of code you ran.
+    - The report is saved under /out.
+  constraints:
+    - Use only the provided synthetic data.
+    - The worker has no network access.
+  capability_scope:
+    allowed_tools: [workspace.list, workspace.read, terminal.exec, terminal.python, output.write]
+    max_side_effect: modify
+    shared_workspaces:
+      - {workspace_id: revenue-recon-synthetic, mode: read}
+  priority: normal
+  limits:
+    max_steps: 30
+    max_tool_calls: 25
+    max_model_tokens: 400000

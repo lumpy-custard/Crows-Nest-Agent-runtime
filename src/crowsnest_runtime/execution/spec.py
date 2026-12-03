@@ -150,7 +150,13 @@ class ExecutionBackend(Protocol):
     def start(self, spec: WorkerSpec) -> WorkerHandle: ...
 
     def exec(
-        self, handle: WorkerHandle, argv: list[str], *, timeout_s: float, max_output: int
+        self,
+        handle: WorkerHandle,
+        argv: list[str],
+        *,
+        timeout_s: float,
+        max_output: int,
+        stdin: str | None = None,
     ) -> ExecResult: ...
 
     def destroy(self, handle: WorkerHandle) -> None: ...

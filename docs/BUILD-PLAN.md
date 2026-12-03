@@ -13,6 +13,9 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Standalone increment: real LLM integration (after Phase 2)
+OpenAI-compatible model adapter, standalone CLI, `terminal.python`, workspace file tools and a no-progress loop guard (ADR-37). Independent of Phase 3. Exit gate: existing automated and Docker tests pass; adapter and CLI tests pass; invalid replies cannot bypass runtime controls; no credential exposure; no leftover workers; at least one genuine autonomous assignment completes with independently verified figures (see `tests/test_live_inference.py`).
+
 ## Background and system context
 Crows Nest is a locally oriented, modular assistant and automation platform. Its intended purpose is to coordinate human requests and specialist services without requiring users to interact with each service separately. It uses an event-driven coordination layer. The generic agent runtime proposed here is a new reusable execution engine, not a replacement for the entire platform. It must work independently of Crows Nest as well as within it.
 
