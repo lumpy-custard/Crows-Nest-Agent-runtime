@@ -131,6 +131,35 @@ class IntegrationConfig(_Strict):
         return out
 
 
+class RetentionConfig(_Strict):
+    """How long finished-task data is kept (Phase 6, ADR-42). ``None`` keeps it forever.
+
+    Applied by ``crowsnest-runtime prune``. Only completed, failed and cancelled
+    tasks are affected; anything queued, running or paused is always kept.
+    """
+
+    # Model transcripts in checkpoints are the most sensitive record and are only
+    # needed to resume, which a finished task cannot.
+    checkpoints_days: int | None = Field(default=None, ge=0)
+    # The durable audit journal (events) of finished tasks.
+    events_days: int | None = Field(default=None, ge=1)
+    # Finished tasks with their results, action ledgers, checkpoints and events.
+    tasks_days: int | None = Field(default=None, ge=1)
+    # Records of Backbone deliveries (used for dedupe; keep longer than redelivery).
+    inbox_days: int | None = Field(default=None, ge=1)
+    # Retained worker outputs of finished tasks, and CLI result files.
+    outputs_days: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _order(self) -> RetentionConfig:
+        t = self.tasks_days
+        for name in ("checkpoints_days", "events_days"):
+            v = getattr(self, name)
+            if t is not None and v is not None and v > t:
+                raise ValueError(f"{name} cannot exceed tasks_days")
+        return self
+
+
 class CredentialFile(_Strict):
     file: str = Field(min_length=1)
 
@@ -221,6 +250,7 @@ class RuntimeConfig(_Strict):
     registry: RegistryConfig = RegistryConfig()
     validation: ValidationConfig = ValidationConfig()
     integration: IntegrationConfig = IntegrationConfig()
+    retention: RetentionConfig = RetentionConfig()
 
     @field_validator("models")
     @classmethod

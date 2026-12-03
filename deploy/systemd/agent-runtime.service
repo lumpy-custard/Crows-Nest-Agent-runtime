@@ -1,0 +1,32 @@
+# Runtime on the host as a systemd service (alternative to compose, ADR-42).
+# Install the package into /opt/agent-runtime/venv and run as a dedicated user
+# that owns /srv/agent-runtime/var and its own rootless Docker daemon.
+# See docs/RUNBOOK.md.
+[Unit]
+Description=Crows Nest agent runtime
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent-runtime
+Group=agent-runtime
+WorkingDirectory=/srv/agent-runtime
+Environment=DOCKER_HOST=unix:///run/user/%U/docker.sock
+ExecStart=/opt/agent-runtime/venv/bin/crowsnest-runtime serve -c /srv/agent-runtime/config/runtime.yaml --workers 2 --log-format json
+# SIGTERM drains: running attempts checkpoint and are recovered by the next start.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/agent-runtime/var /srv/agent-runtime/backups
+ReadOnlyPaths=/srv/agent-runtime/config /run/agent-runtime/secrets
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

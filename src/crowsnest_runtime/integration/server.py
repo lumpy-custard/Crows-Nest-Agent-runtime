@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -32,6 +33,7 @@ class RuntimeServer:
         publisher: Any = None,
         poll_seconds: float = 1.0,
         publish_seconds: float = 2.0,
+        metrics: Any = None,
     ) -> None:
         if not services:
             raise ValueError("at least one worker is required")
@@ -43,6 +45,9 @@ class RuntimeServer:
         self.stopping = threading.Event()
         self._threads: list[threading.Thread] = []
         self.errors: list[str] = []
+        from .metrics import ProcessMetrics
+
+        self.metrics = metrics or ProcessMetrics()
 
     def start(self) -> None:
         for svc in self._services:
@@ -71,9 +76,12 @@ class RuntimeServer:
 
     def _work(self, svc: ExecutionService) -> None:
         while not self.stopping.is_set():
+            began = time.monotonic()
             ran = self._safely(svc.run_next)
             if ran is None:
                 self.stopping.wait(self._poll)
+            else:
+                self.metrics.record_attempt(ran, time.monotonic() - began)
 
     def _publish(self) -> None:
         while not self.stopping.wait(self._publish_every):
@@ -85,4 +93,5 @@ class RuntimeServer:
         except Exception as exc:  # noqa: BLE001 - keep the service alive, record why
             log.exception("%s failed", getattr(fn, "__name__", fn))
             self.errors.append(f"{type(exc).__name__}: {exc}")
+            self.metrics.record_error()
             return None

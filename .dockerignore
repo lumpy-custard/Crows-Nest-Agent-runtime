@@ -1,0 +1,10 @@
+.git
+var
+**/__pycache__
+**/*.pyc
+.venv
+.v
+tests
+docs
+deploy
+examples

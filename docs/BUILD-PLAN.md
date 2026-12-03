@@ -13,6 +13,15 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 6 status
+Implemented (ADR-42). The exit gate is a human review: [PILOT-READINESS.md](PILOT-READINESS.md) collects the evidence and the decisions for the platform owner.
+- **Observability:** `/metrics`, `status`, JSON logs and an alert table in [RUNBOOK.md](RUNBOOK.md).
+- **Retention:** `retention:` windows applied by `prune`. **Backups:** `backup`, plus a refusal to run on a newer schema.
+- **Packaging:** non-root runtime image, hardened compose file, systemd unit and rootless Docker.
+- **Load profiling:** `tools/load_profile.py`, baseline in [SLO.md](SLO.md). It found and fixed an intake backlog stall.
+- **Adversarial tests:** `tests/test_adversarial.py`. These found and fixed poison bodies being redelivered forever and stalled clients holding threads.
+- **Proposed for approval:** the release and rollback procedure ([RELEASE.md](RELEASE.md)) and the SLO targets ([SLO.md](SLO.md)).
+
 ### Phase 5 status
 Implemented (ADR-41), without changes to existing services. Exit gate evidence:
 - `tests/test_crowsnest_e2e.py` drives the runtime over HTTP exactly as Backbone delivers. It covers delegation with Librarian retrieval through the Broker, validation correction, escalation for approval, a question relayed by the director, cancellation and recovery after a worker dies. Every envelope and trace is validated against the real Backbone schemas.

@@ -100,6 +100,12 @@ Persist action intent before external invocation. Use stable idempotency keys fo
 
 Containers are disposable; reconstruct from pinned image, durable checkpoints and authorised workspace artefacts. Arbitrary in-memory process state is not guaranteed recoverable; checkpoint at safe boundaries. Enforce filesystem/network/resource isolation and deny host socket/credential mounts. Use separate policy gates before consequential side effects; retrospective result review is insufficient for high-risk actions.
 
+## Operations (ADR-42)
+- `/metrics` (Prometheus text) and `status` report state from the durable store, so every process reports the same truth, plus per-process attempt counters. Metric labels are bounded identifiers, never task content, identities or secrets.
+- Retention windows (`retention:`) are applied by `prune` to finished tasks only. Events not yet offered to Backbone are kept.
+- `backup` makes consistent online copies. A release refuses a database migrated by a newer release, so rollback restores the pre-upgrade backup.
+- Deployment: a non-root runtime image or a systemd unit; workers run on a rootless Docker daemon. See [RUNBOOK.md](RUNBOOK.md), [RELEASE.md](RELEASE.md) and [SLO.md](SLO.md).
+
 ## Crows Nest integration (ADR-41)
 - The runtime is a generic Backbone service (`service.yaml`, `service/agent-runtime`). No Backbone code knows about it.
 - Directors delegate by events (`agent-runtime.task.requested`, `task.control-requested`, `human-input.provided`). Backbone delivers them to the intake endpoint, which records each delivery once, maps the source service to a director, and lets directors act only on their own tasks.

@@ -1,0 +1,57 @@
+# Pilot readiness review
+
+**Status:** Awaiting human review. This checklist is the Phase 6 exit gate: "Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established." Engineering has prepared the evidence. The decisions marked **Decision** belong to the platform owner.
+
+## Evidence prepared (engineering)
+- [x] **Phases 1–6 implemented and merged**, each through a reviewed PR verified from a clean worktree.
+- [x] **Automated suites pass:**
+  - unit, integration and end-to-end (`make test`);
+  - Docker isolation (`make test-docker`);
+  - Backbone compatibility (`make certify`);
+  - adversarial boundary tests (`tests/test_adversarial.py`).
+- [x] **Security invariants are covered by tests:**
+  - credentials never reach models, workers, events or logs;
+  - workers have no network;
+  - redirects are never followed, and endpoints come only from configuration;
+  - approvals and activation are human only;
+  - directors are scoped;
+  - deliveries are idempotent;
+  - hostile bodies get final answers.
+- [x] **Observability:** `/metrics`, `status`, JSON logs, and an alert table ([RUNBOOK.md](RUNBOOK.md)).
+- [x] **Retention and redaction:** `retention:` and `prune`, with secrets scrubbed before they are recorded.
+- [x] **Backups and restore:** `backup`, the restore procedure, and a guard that stops an older release from running on a newer schema.
+- [x] **Packaging:** a non-root image with a hardened compose file, and a systemd unit.
+- [x] **Load baseline** ([SLO.md](SLO.md)).
+- [x] **Proposed procedures:** release and rollback ([RELEASE.md](RELEASE.md)) and SLO targets ([SLO.md](SLO.md)).
+
+## Decisions for the platform owner
+1. **Delivery authentication (ADR-41).**
+   - The gap: Backbone posts deliveries without authentication, so anything that can reach the intake can act as a director within that director's limits.
+   - Options:
+     - (a) accept for the pilot with the intake bound to the Backbone delivery network only (current default; remote approvals off);
+     - (b) add authenticated delivery to Backbone first, which is a Backbone change.
+2. **Governed registration.** Approve `service.yaml` registration, `service/agent-runtime` workload enrollment and the event grants. Grant the Broker capabilities to be offered (e.g. `librarian.retrieve`, `librarian.proposal.create`) through the governed environment manifest.
+3. **Director client change.** Schedule the Interface Agent change so Penny and AVA publish `agent-runtime.*` requests and consume the results.
+4. **Worker daemon.** Provide rootless Docker for the runtime user on the pilot host. The alternative is to accept the documented risk of a rootful socket (not recommended).
+5. **Retention windows.** Approve or adjust the starting point in RUNBOOK section 5. Until approved, nothing is pruned.
+6. **Approve [RELEASE.md](RELEASE.md) and the SLO targets in [SLO.md](SLO.md).**
+7. **Pilot scope.**
+   - Which directors take part.
+   - Which agent definitions are active.
+   - Which tools are offered.
+   - The global policy limits (budgets, approval thresholds).
+
+## Pilot host checklist (operations)
+- [ ] Rootless Docker for `agent-runtime`; worker image built; `make test-docker` passes on the host.
+- [ ] Vault Agent renders secrets to `/run/agent-runtime/secrets` with mode 0600; mTLS certificates for Backbone are in place.
+- [ ] `crowsnest-runtime validate` shows no warnings, and its notes have been read.
+- [ ] `make load-profile` re-baselined on the host and recorded in SLO.md.
+- [ ] Probes, scraping and alerts configured as in RUNBOOK section 2.
+- [ ] Backup timer running; one restore tested on a scratch host.
+- [ ] One synthetic task delegated by each pilot director completes end to end.
+
+## Sign-off
+| Role | Name | Date | Decision |
+|---|---|---|---|
+| Platform owner | | | |
+| Operations | | | |

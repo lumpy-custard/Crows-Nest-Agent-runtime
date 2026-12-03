@@ -1,0 +1,102 @@
+# Runtime operations runbook (pilot)
+
+For the agent runtime running as the Crows Nest service `agent-runtime` (ADR-41, ADR-42). Commands assume `-c /srv/agent-runtime/config/runtime.yaml`. With compose, prefix them with `docker compose -f deploy/compose.yaml exec runtime crowsnest-runtime`.
+
+## 1. Install
+1. **Create the user `agent-runtime`.** It owns these directories:
+   - `/srv/agent-runtime/var`: state, results and workspaces; mode 0700.
+   - `/srv/agent-runtime/backups`: mode 0700.
+
+   Configuration, together with `agents/`, goes in `/srv/agent-runtime/config`, readable by that user only.
+2. **Set up rootless Docker for that user** ([docs.docker.com/engine/security/rootless](https://docs.docker.com/engine/security/rootless/)). Then build the worker image as that user with `make worker-image`. Do not give the runtime a rootful Docker socket: that is root on the host.
+3. **Have Vault Agent render secrets** into `/run/agent-runtime/secrets`, mode 0600, owned by `agent-runtime`. Reference them in `credentials:` as `{file: /run/agent-runtime/secrets/<name>}`. The runtime refuses files that other users can read.
+4. **Choose a deployment:**
+   - **Container:** `make runtime-image`, then `docker compose -f deploy/compose.yaml up -d`. Set `RUNTIME_UID`/`RUNTIME_GID` to the owner of `/srv/agent-runtime`. Set `RUNTIME_INTAKE_BIND` to the address Backbone delivers to.
+   - **Host:** install into `/opt/agent-runtime/venv` (`pip install .`), then copy `deploy/systemd/agent-runtime.service` to `/etc/systemd/system/` and `systemctl enable --now agent-runtime`.
+5. **Run `crowsnest-runtime validate`.** Act on every `note:` and `warning:` before going live.
+6. **Schedule the daily jobs** (systemd timers or cron, as `agent-runtime`):
+   - `crowsnest-runtime backup /srv/agent-runtime/backups/rt-$(date +%F-%H%M).db`
+   - `crowsnest-runtime prune --apply` (only after `retention:` is agreed; see section 5)
+   - Delete backups older than the agreed backup retention.
+
+## 2. Health and monitoring
+- **Liveness:** `GET /health` → 200. **Readiness:** `GET /ready` → 200 when the store answers.
+- **Metrics:** scrape `GET /metrics` every 30 s. `crowsnest-runtime status` shows the same picture; it exits 1 when attention is needed.
+- **Logs:** `--log-format json`, one object per line, to the journal or Docker logs. Logs never contain secrets; if you ever see one, treat it as an incident (section 4.6).
+
+Alerts (thresholds from [SLO.md](SLO.md)):
+
+| Alert | Condition | Severity | Go to |
+|---|---|---|---|
+| Runtime down | `/health` fails 3 checks in a row | page | 4.1 |
+| Queue stalled | `oldest_queued_seconds` > 300 for 10 min | page | 4.2 |
+| Expired leases | `expired_leases` > 0 for 10 min | ticket | 4.2 |
+| Uncertain action | `uncertain_actions` > 0 | ticket, same day | 4.3 |
+| Approvals or questions waiting | `awaiting_approval + awaiting_input` > 0 for 4 h | ticket | 4.4 |
+| Publishing lag | `publish_lag_events` > 100 for 10 min | page | 4.5 |
+| Publish refused | `publish_failures` increases | ticket | 4.5 |
+| Worker errors | `worker_errors_total` increases | ticket | 4.1 |
+
+## 3. Routine operations
+- **Stop and start:** `systemctl stop agent-runtime`, or `docker compose stop`. SIGTERM lets running attempts reach a checkpoint. A second signal exits immediately. Either way, interrupted tasks resume after their lease expires (`service.lease_seconds`, default 300 s).
+- **Pause, cancel or reprioritise a task:** use `tasks`, `show <id>`, `pause`, `cancel` and `priority <id> <level>`, or the director sends `agent-runtime.task.control-requested`.
+- **Approvals:** `approvals`, then `approve|deny <task> <seq> --by <you> --note "..."`, then `resume <task>`. Only people may approve. Remote approvals stay off unless delivery authentication exists (ADR-41).
+- **Questions from agents:** `questions`, then `answer <task> <seq> --by <you> --text "..."`, then `resume <task>`.
+- **Agent definitions:** `definitions list`, then `definitions propose|evaluate|approve|activate` (ADR-40). Only people approve and activate; agents can only propose.
+- **Rotating a secret:** let Vault re-render the file. The runtime reads secret files fresh on each use, so no restart is needed. For mTLS certificates, restart the runtime after rotation.
+
+## 4. Incidents
+### 4.1 Runtime down or crashing
+1. Run `systemctl status` / `docker compose ps`, then read the last 200 log lines.
+2. Run `crowsnest-runtime validate`. A configuration error is the most common cause after a change.
+3. If you see `database has migrations ... that this release does not know`: an older release is running against a newer database. Follow the rollback procedure in [RELEASE.md](RELEASE.md).
+4. If the database is corrupt (`PRAGMA integrity_check` is not `ok`), stop the runtime and restore the latest backup (section 6). Tasks accepted since that backup are lost and must be resubmitted by their directors. Tell them which tasks.
+
+### 4.2 Queue stalled or leases expired
+- Check that workers are running (`serving: N worker(s)` in the log at start) and that `--workers` ≤ `service.max_concurrent`. Standard work can only use `max_concurrent - reserved_for_directors` slots.
+- Expired leases recover by themselves when a worker claims the task again. If they persist, a worker is stuck: restart the runtime.
+- Check that the model endpoint answers (`validate` checks the configuration only). Task failures that name the model point to the LLM Gateway.
+
+### 4.3 Uncertain action outcome
+The runtime could not tell whether a side effect happened. For example, a non-idempotent call timed out. The task is paused and will not retry by itself.
+1. Run `show <task>` to see the action, its tool and its idempotency key.
+2. Check the target system for the effect.
+3. Record what you found: `resolve <task> <seq> succeeded|failed --by <you> --note "..."`. Then run `resume <task>`.
+
+### 4.4 Approvals or questions waiting
+Tell the requesting director or person. Nothing is lost by waiting: the task stays paused. If the decision no longer matters, cancel the task.
+
+### 4.5 Backbone publishing lag or refusals
+- **Lag growing:** check that Backbone is reachable, and check the mTLS certificate dates. Lag clears by itself once Backbone accepts events again, because publishing resumes from the durable cursor.
+- **Refusals:** `crowsnest-runtime publish` lists refused events and the reason (usually 422, a schema mismatch). This is a runtime/Backbone contract issue: raise it with the reason. Do not edit the journal.
+
+### 4.6 Suspected secret exposure or intake abuse
+1. Rotate the credential in Vault first.
+2. Bind the intake to localhost (`RUNTIME_INTAKE_BIND=127.0.0.1`) or stop the runtime.
+3. Check `deliveries{outcome="rejected"}` and the inbox (`agent-runtime.request.rejected` events) for unexpected sources.
+4. Preserve the database and logs (a `backup`) before pruning anything.
+
+## 5. Retention
+Agree the windows, record them in `retention:`, check with `prune` (dry run), then schedule `prune --apply`.
+
+Suggested pilot starting point, for review:
+
+| Setting | Days | Why |
+|---|---|---|
+| `checkpoints_days` | 7 | Transcripts are only needed to resume, and finished tasks cannot resume. |
+| `outputs_days` | 30 | Worker outputs and result files. |
+| `events_days` | 90 | The audit journal. Keep it long enough for incident review. |
+| `tasks_days` | 180 | The task record, result and action ledger. |
+| `inbox_days` | 30 | Must exceed Backbone's redelivery window. |
+
+## 6. Backup and restore
+- **Back up:** `crowsnest-runtime backup <new file>`. This is safe while running and checks integrity.
+- **Restore:**
+  1. Stop the runtime.
+  2. Move the current `var/state/rt.db*` (database, `-wal` and `-shm`) aside.
+  3. Copy the backup to `var/state/rt.db`, owned by the runtime user, mode 0600.
+  4. Run `crowsnest-runtime status` to check it.
+  5. Start the runtime.
+
+  Tasks that were running when the backup was taken resume after their leases expire. Deliveries received since the backup are not in the inbox, so Backbone redeliveries are accepted again. Task submission is idempotent per task id.
+- Test a restore on a scratch host monthly during the pilot.

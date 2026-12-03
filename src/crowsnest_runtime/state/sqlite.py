@@ -47,6 +47,10 @@ from .store import (
 _MIGRATIONS = "crowsnest_runtime.state.migrations.sqlite"
 
 
+class SchemaTooNew(RuntimeError):
+    """The database was migrated by a newer release."""
+
+
 def apply_migrations(db: sqlite3.Connection, now: str) -> None:
     """Apply pending numbered migrations inside the caller's transaction."""
     db.execute(
@@ -58,6 +62,16 @@ def apply_migrations(db: sqlite3.Connection, now: str) -> None:
         (f for f in resources.files(_MIGRATIONS).iterdir() if f.name.endswith(".sql")),
         key=lambda f: f.name,
     )
+    known = {f.name.removesuffix(".sql") for f in files}
+    unknown = sorted(done - known)
+    if unknown:
+        # A rollback to an older release must not run on a schema it does not
+        # understand (ADR-42): restore the backup taken before the upgrade instead.
+        raise SchemaTooNew(
+            f"database has migrations {unknown} that this release does not know; "
+            "it was upgraded by a newer release. Restore the pre-upgrade backup to "
+            "roll back (docs/RELEASE.md)"
+        )
     for f in files:
         version = f.name.removesuffix(".sql")
         if version in done:
@@ -156,6 +170,136 @@ class SQLiteTaskStore:
         sql += " ORDER BY created_at, queue_seq"
         with self._lock:
             return [_record(r) for r in self._db.execute(sql, args)]
+
+    TERMINAL = (TaskStatus.COMPLETED.value, TaskStatus.FAILED.value, TaskStatus.CANCELLED.value)
+
+    def prune(
+        self,
+        *,
+        checkpoints_before: datetime | None = None,
+        events_before: datetime | None = None,
+        tasks_before: datetime | None = None,
+        inbox_before: datetime | None = None,
+        publishing: bool = False,
+        apply: bool = False,
+    ) -> dict[str, int]:
+        """Delete retained data of *finished* tasks last updated before each cutoff.
+
+        Queued, running and paused tasks are never touched, and events Backbone
+        has not yet been offered are kept. Dry run unless ``apply``.
+        """
+        counts = {"checkpoints": 0, "events": 0, "tasks": 0, "actions": 0, "inbox": 0}
+        terminal = ",".join("?" * len(self.TERMINAL))
+        with self._tx() as db:
+            cursor = db.execute(
+                "SELECT position FROM publish_cursors WHERE name = 'backbone'"
+            ).fetchone()
+            # With Backbone publishing on, only events already offered may go.
+            published_upto = cursor[0] if cursor is not None else (0 if publishing else None)
+
+            def finished(before: datetime) -> str:
+                return (
+                    f"SELECT task_id FROM tasks WHERE status IN ({terminal}) "
+                    f"AND updated_at < '{_ts(before)}'"
+                )
+
+            plan: list[tuple[str, str, tuple[Any, ...]]] = []
+            if checkpoints_before is not None:
+                plan.append(
+                    (
+                        "checkpoints",
+                        f"checkpoints WHERE task_id IN ({finished(checkpoints_before)})",
+                        self.TERMINAL,
+                    )
+                )
+            if events_before is not None:
+                guard = "" if published_upto is None else f" AND position <= {int(published_upto)}"
+                plan.append(
+                    (
+                        "events",
+                        f"events WHERE task_id IN ({finished(events_before)}){guard}",
+                        self.TERMINAL,
+                    )
+                )
+            if tasks_before is not None:
+                sub = finished(tasks_before)
+                guard = "" if published_upto is None else f" AND position <= {int(published_upto)}"
+                # A task goes with everything recorded about it.
+                plan += [
+                    ("checkpoints", f"checkpoints WHERE task_id IN ({sub})", self.TERMINAL),
+                    ("actions", f"actions WHERE task_id IN ({sub})", self.TERMINAL),
+                    ("events", f"events WHERE task_id IN ({sub}){guard}", self.TERMINAL),
+                ]
+            if inbox_before is not None:
+                plan.append(("inbox", "inbox WHERE received_at < ?", (_ts(inbox_before),)))
+            for kind, where, args in plan:
+                counts[kind] += db.execute(f"SELECT COUNT(*) FROM {where}", args).fetchone()[0]
+                if apply:
+                    db.execute(f"DELETE FROM {where}", args)
+            if tasks_before is not None:
+                where = (
+                    f"tasks WHERE status IN ({terminal}) AND updated_at < ? AND NOT EXISTS "
+                    "(SELECT 1 FROM events e WHERE e.task_id = tasks.task_id)"
+                    if apply
+                    else f"tasks WHERE status IN ({terminal}) AND updated_at < ?"
+                )
+                args = (*self.TERMINAL, _ts(tasks_before))
+                counts["tasks"] = db.execute(f"SELECT COUNT(*) FROM {where}", args).fetchone()[0]
+                if apply:
+                    db.execute(f"DELETE FROM {where}", args)
+        return counts
+
+    def stats(self) -> dict[str, Any]:
+        """Operational counters for metrics and status (Phase 6). Read-only, cheap."""
+        now = self._clock.now()
+        with self._lock:
+            db = self._db
+            by_status = {
+                r[0]: r[1] for r in db.execute("SELECT status, COUNT(*) FROM tasks GROUP BY status")
+            }
+            oldest = db.execute(
+                "SELECT MIN(created_at) FROM tasks WHERE status = ?", (TaskStatus.QUEUED.value,)
+            ).fetchone()[0]
+            expired = db.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = ? AND lease_expires_at < ?",
+                (TaskStatus.RUNNING.value, _ts(now)),
+            ).fetchone()[0]
+            actions = {
+                r[0]: r[1]
+                for r in db.execute(
+                    "SELECT outcome, COUNT(*) FROM actions WHERE outcome IN (?, ?, ?) "
+                    "GROUP BY outcome",
+                    (
+                        ActionOutcome.AWAITING_APPROVAL.value,
+                        ActionOutcome.AWAITING_INPUT.value,
+                        ActionOutcome.UNKNOWN.value,
+                    ),
+                )
+            }
+            last_event = db.execute("SELECT MAX(position) FROM events").fetchone()[0] or 0
+            cursor = db.execute(
+                "SELECT position FROM publish_cursors WHERE name = 'backbone'"
+            ).fetchone()
+            failures = db.execute("SELECT COUNT(*) FROM publish_failures").fetchone()[0]
+            inbox = {
+                r[0]: r[1]
+                for r in db.execute("SELECT outcome, COUNT(*) FROM inbox GROUP BY outcome")
+            }
+        oldest_age = 0.0
+        if oldest:
+            oldest_age = max(0.0, (now - _parse_ts(oldest)).total_seconds())  # type: ignore[operator]
+        return {
+            "tasks": {s.value: by_status.get(s.value, 0) for s in TaskStatus},
+            "oldest_queued_seconds": oldest_age,
+            "expired_leases": expired,
+            "awaiting_approval": actions.get(ActionOutcome.AWAITING_APPROVAL.value, 0),
+            "awaiting_input": actions.get(ActionOutcome.AWAITING_INPUT.value, 0),
+            "uncertain_actions": actions.get(ActionOutcome.UNKNOWN.value, 0),
+            "events": last_event,
+            "publish_lag": None if cursor is None else last_event - cursor[0],
+            "publish_failures": failures,
+            "deliveries": inbox,
+        }
 
     def claim(self, worker_id: str, lease_seconds: float, capacity: Capacity) -> Lease | None:
         now = self._clock.now()
@@ -605,13 +749,15 @@ class SQLiteTaskStore:
             ).fetchall()
         return [(r[0], r[1], r[2]) for r in rows]
 
-    def inbox_seen(self, event_id: str) -> tuple[str, str] | None:
-        """(outcome, detail) of an already-received delivery, or ``None``."""
+    def inbox_seen(self, event_id: str) -> tuple[str, str, UUID | None] | None:
+        """(outcome, detail, task_id) of an already-received delivery, or ``None``."""
         with self._lock:
             row = self._db.execute(
-                "SELECT outcome, detail FROM inbox WHERE event_id = ?", (event_id,)
+                "SELECT outcome, detail, task_id FROM inbox WHERE event_id = ?", (event_id,)
             ).fetchone()
-        return None if row is None else (row[0], row[1])
+        if row is None:
+            return None
+        return row[0], row[1], None if row[2] is None else UUID(row[2])
 
     def record_inbox(
         self,

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from ..core.contracts import Checkpoint, Event, Priority, Result, TaskContract, TaskStatus
@@ -148,6 +148,10 @@ class Lease:
 class TaskStore(Protocol):
     # --- lifecycle ---------------------------------------------------------
     def migrate(self) -> None: ...
+
+    def stats(self) -> dict[str, Any]:
+        """Operational counters (task states, queue age, escalations, publishing lag)."""
+        ...
 
     def close(self) -> None: ...
 
