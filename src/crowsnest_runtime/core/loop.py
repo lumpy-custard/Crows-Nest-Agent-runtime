@@ -5,15 +5,21 @@ by agent definition and task contract. Stages:
 
     receive -> context -> plan -> act -> evaluate -> check -> return
 
-Phase 1 scope: in-process execution, in-memory action ledger, deterministic
-validation with bounded self-correction. Durable checkpoints, isolation,
-scheduling, independent review and approvals arrive in later phases and plug
-in behind the same interfaces.
+Durability (FR10, ADR-14): every action's intent is written to the journal
+before invocation and its outcome after. A checkpoint is written at each safe
+step boundary. On resume the loop restores the last checkpoint and reconciles
+any actions recorded after it instead of asking the model to redo them:
+
+* resolved actions are replayed into the transcript from the ledger;
+* intended-but-unresolved actions are re-invoked with the same idempotency key
+  only if the tool is idempotent, reconciled through the provider if it can
+  say what happened, and otherwise escalated as uncertain.
 """
 
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -25,6 +31,7 @@ from ..validation.deterministic import check_deliverables
 from .contracts import (
     ActionOutcome,
     ActionRecord,
+    Checkpoint,
     FailureReport,
     ResourceUsage,
     Result,
@@ -34,6 +41,7 @@ from .contracts import (
     ValidationStatus,
 )
 from .events import EventEmitter
+from .journal import Control, InMemoryJournal, Journal, ResumeState, StoredAction
 from .ports import (
     Clock,
     ContextProvider,
@@ -52,12 +60,17 @@ from .ports import (
     TaskEnvironment,
     ToolOutcomeUnknown,
     ToolProvider,
+    ToolResult,
     ToolSpec,
 )
 
+# Consecutive write conflicts on one tool before escalating instead of retrying (FR16).
+MAX_CONFLICTS_PER_TOOL = 2
 # Identical failing calls in a row: warn the agent at the first number, pause at the second.
 REPEAT_WARNING_AT = 2
 REPEAT_PAUSE_AT = 3
+
+Catalogue = dict[str, tuple[ToolSpec, ToolProvider]]
 
 
 class ModelRouter(Protocol):
@@ -73,6 +86,7 @@ class _Run:
     scope: EffectiveScope
     attempt_id: UUID
     emit: EventEmitter
+    journal: Journal
     messages: list[Message] = field(default_factory=list)
     plan: tuple[str, ...] = ()
     ledger: list[ActionRecord] = field(default_factory=list)
@@ -85,6 +99,8 @@ class _Run:
     skills: dict[str, tuple[SkillSpec, SkillProvider]] = field(default_factory=dict)
     loaded_skills: set[str] = field(default_factory=set)
     environment: TaskEnvironment | None = None
+    checkpoint_seq: int = -1
+    conflicts: Counter[str] = field(default_factory=Counter)
     last_failure: str | None = None
     failure_repeats: int = 0
 
@@ -145,7 +161,13 @@ class AgentRuntime:
 
     # ------------------------------------------------------------------ run
 
-    def run(self, contract: TaskContract) -> Result:
+    def run(self, contract: TaskContract, journal: Journal | None = None) -> Result:
+        """Run (or resume, if ``journal`` holds prior state) one attempt of ``contract``.
+
+        :class:`~crowsnest_runtime.core.journal.LeaseLost` raised by the journal
+        propagates: the caller no longer owns the task and must not write results.
+        """
+        journal = journal or InMemoryJournal()
         attempt_id = uuid4()
         emit = EventEmitter(
             self._sink,
@@ -156,12 +178,22 @@ class AgentRuntime:
         )
         run: _Run | None = None
         try:
-            run = self._receive(contract, attempt_id, emit)
+            resume = journal.load()
+            run = self._receive(contract, attempt_id, emit, journal)
             self._provision(run)
             catalogue = self._discover(run)
-            self._assemble_context(run, catalogue)
-            if run.definition.planning_required:
-                self._plan(run, catalogue)
+            if resume.checkpoint is not None:
+                self._restore(run, resume)
+                self._reconcile(run, catalogue, resume)
+            elif resume.actions:
+                raise self._pause(
+                    run, "inconsistent_state", "actions were recorded without a checkpoint"
+                )
+            else:
+                self._assemble_context(run, catalogue)
+                if run.definition.planning_required:
+                    self._plan(run, catalogue)
+                self._checkpoint(run)
             return self._act(run, catalogue)
         except _Stop as stop:
             return stop.result
@@ -171,7 +203,9 @@ class AgentRuntime:
 
     # -------------------------------------------------------------- stages
 
-    def _receive(self, contract: TaskContract, attempt_id: UUID, emit: EventEmitter) -> _Run:
+    def _receive(
+        self, contract: TaskContract, attempt_id: UUID, emit: EventEmitter, journal: Journal
+    ) -> _Run:
         emit.emit(
             "task.received",
             {
@@ -224,6 +258,7 @@ class AgentRuntime:
             scope=scope,
             attempt_id=attempt_id,
             emit=emit,
+            journal=journal,
         )
         emit.emit(
             "task.started",
@@ -265,8 +300,8 @@ class AgentRuntime:
             {"retained_outputs": list(getattr(env, "retained_outputs", []))},
         )
 
-    def _discover(self, run: _Run) -> dict[str, tuple[ToolSpec, ToolProvider]]:
-        catalogue: dict[str, tuple[ToolSpec, ToolProvider]] = {}
+    def _discover(self, run: _Run) -> Catalogue:
+        catalogue: Catalogue = {}
         providers = [*self._providers, *(run.environment.tools if run.environment else [])]
         for provider in providers:
             for spec in provider.list_tools():
@@ -300,7 +335,7 @@ class AgentRuntime:
             )
         return catalogue
 
-    def _assemble_context(self, run: _Run, catalogue: dict[str, Any]) -> None:
+    def _assemble_context(self, run: _Run, catalogue: Catalogue) -> None:
         c = run.contract
         system = "\n".join(
             part
@@ -336,7 +371,7 @@ class AgentRuntime:
             {"refs_requested": list(c.context_refs), "refs_resolved": [i.ref for i in items]},
         )
 
-    def _plan(self, run: _Run, catalogue: dict[str, tuple[ToolSpec, ToolProvider]]) -> None:
+    def _plan(self, run: _Run, catalogue: Catalogue) -> None:
         response = self._call_model(run, catalogue, stage="plan")
         if response.kind != "plan" or not response.plan:
             raise self._fail(run, "protocol_violation", "planning stage did not return a plan")
@@ -346,9 +381,12 @@ class AgentRuntime:
         )
         run.emit.emit("plan.created", {"steps": list(response.plan)})
 
-    def _act(self, run: _Run, catalogue: dict[str, tuple[ToolSpec, ToolProvider]]) -> Result:
+    def _act(self, run: _Run, catalogue: Catalogue) -> Result:
         limits = run.contract.limits
-        while run.steps < limits.max_steps:
+        while True:
+            self._check_control(run)
+            if run.steps >= limits.max_steps:
+                raise self._pause(run, "step_limit", f"reached max_steps={limits.max_steps}")
             run.steps += 1
             response = self._call_model(run, catalogue, stage="act")
             if response.kind == "plan":
@@ -365,23 +403,14 @@ class AgentRuntime:
                 result = self._evaluate(run, response)
                 if result is not None:
                     return result
-        raise self._pause(run, "step_limit", f"reached max_steps={limits.max_steps}")
+            self._checkpoint(run)
 
-    def _tool_call(
-        self,
-        run: _Run,
-        catalogue: dict[str, tuple[ToolSpec, ToolProvider]],
-        response: ModelResponse,
-    ) -> None:
+    # ----------------------------------------------------------- actions
+
+    def _tool_call(self, run: _Run, catalogue: Catalogue, response: ModelResponse) -> None:
         name = response.tool_name or ""
-        run.messages.append(
-            Message(
-                role=Role.ASSISTANT,
-                content=json.dumps(
-                    {"tool_call": name, "arguments": response.arguments}, default=str
-                ),
-            )
-        )
+        arguments = dict(response.arguments)
+        run.messages.append(_tool_call_message(name, arguments))
         if run.tool_calls >= run.contract.limits.max_tool_calls:
             raise self._pause(
                 run,
@@ -392,114 +421,115 @@ class AgentRuntime:
 
         entry = catalogue.get(name)
         spec = entry[0] if entry else None
-        decision = self._policy.authorise(run.scope, spec, name, response.arguments)
+        decision = self._policy.authorise(run.scope, spec, name, arguments)
         sequence = len(run.ledger)
         if not decision.allowed:
-            run.ledger.append(
-                ActionRecord(
-                    action_id=uuid4(),
-                    sequence=sequence,
-                    tool=name,
-                    side_effect=spec.side_effect if spec else SideEffectLevel.READ,
-                    idempotency_key="",
-                    outcome=ActionOutcome.DENIED,
-                    detail=decision.reason,
-                )
+            record = ActionRecord(
+                action_id=uuid4(),
+                sequence=sequence,
+                tool=name,
+                side_effect=spec.side_effect if spec else SideEffectLevel.READ,
+                idempotency_key="",
+                outcome=ActionOutcome.DENIED,
+                detail=decision.reason,
             )
+            run.journal.record_action(StoredAction(record, arguments))
+            run.ledger.append(record)
             run.emit.emit("action.denied", {"tool": name, "reason": decision.reason})
-            run.messages.append(
-                Message(
-                    role=Role.TOOL, content=json.dumps({"tool": name, "denied": decision.reason})
-                )
-            )
+            run.messages.append(_denied_message(name, decision.reason))
             return
 
         assert spec is not None and entry is not None
-        provider = entry[1]
-        key = f"{run.contract.task_id}:{sequence}"
+        # An immediate cancellation must stop before any further external effect.
+        if run.journal.control() is Control.CANCEL_IMMEDIATE:
+            raise self._cancel(run)
         intent = ActionRecord(
             action_id=uuid4(),
             sequence=sequence,
             tool=name,
             side_effect=spec.side_effect,
-            idempotency_key=key,
+            idempotency_key=f"{run.contract.task_id}:{sequence}",
             outcome=ActionOutcome.INTENDED,
         )
-        # Intent is recorded before invocation (ARCHITECTURE: critical execution semantics).
+        # Intent is durable before invocation (ARCHITECTURE: critical execution semantics).
+        run.journal.record_action(StoredAction(intent, arguments))
         run.ledger.append(intent)
+        self._invoke(run, spec, entry[1], intent, arguments)
+
+    def _invoke(
+        self,
+        run: _Run,
+        spec: ToolSpec,
+        provider: ToolProvider,
+        intent: ActionRecord,
+        arguments: dict[str, Any],
+    ) -> None:
+        name, sequence = intent.tool, intent.sequence
         intended = run.emit.emit(
             "action.intended",
             {
                 "tool": name,
                 "sequence": sequence,
                 "side_effect": spec.side_effect.name,
-                "arguments": response.arguments,
+                "arguments": arguments,
             },
         )
         try:
-            outcome = provider.invoke(name, dict(response.arguments), key)
+            outcome = provider.invoke(name, dict(arguments), intent.idempotency_key)
         except Exception as exc:  # noqa: BLE001
             # The provider could not tell us what happened. For non-idempotent
             # tools we must not guess or retry: pause and escalate.
-            uncertain = isinstance(exc, ToolOutcomeUnknown) or not spec.idempotent
-            if uncertain:
-                run.ledger[sequence] = intent.model_copy(
-                    update={"outcome": ActionOutcome.UNKNOWN, "detail": str(exc)}
-                )
-                run.emit.emit(
-                    "action.uncertain",
-                    {"tool": name, "sequence": sequence, "error": str(exc)},
-                    causation_id=intended.event_id,
-                )
-                raise self._pause(
-                    run,
-                    "uncertain_side_effect",
-                    f"outcome of '{name}' (action {sequence}) is unknown; reconciliation required",
-                ) from None
-            run.ledger[sequence] = intent.model_copy(
-                update={"outcome": ActionOutcome.FAILED, "detail": str(exc)}
-            )
-            run.emit.emit(
-                "action.failed",
-                {"tool": name, "sequence": sequence, "error": str(exc)},
-                causation_id=intended.event_id,
-            )
-            run.messages.append(
-                Message(
-                    role=Role.TOOL,
-                    content=json.dumps({"tool": name, "error": str(exc)}),
-                    trusted=False,
-                )
-            )
-            self._track_repeats(run, name, response.arguments, failed=True)
-            return
+            if isinstance(exc, ToolOutcomeUnknown) or not spec.idempotent:
+                self._mark_uncertain(run, intent, arguments, str(exc), intended.event_id)
+            outcome = ToolResult(ok=False, error=str(exc))
+        self._settle(run, intent, arguments, outcome, intended.event_id)
 
+    def _settle(
+        self,
+        run: _Run,
+        intent: ActionRecord,
+        arguments: dict[str, Any],
+        outcome: ToolResult,
+        causation: UUID | None,
+    ) -> None:
+        """Record a definite outcome durably, then show it to the model as untrusted data."""
+        name, sequence = intent.tool, intent.sequence
         if outcome.ok:
-            run.ledger[sequence] = intent.model_copy(update={"outcome": ActionOutcome.SUCCEEDED})
-            run.emit.emit(
-                "action.succeeded",
-                {"tool": name, "sequence": sequence},
-                causation_id=intended.event_id,
-            )
+            record = intent.model_copy(update={"outcome": ActionOutcome.SUCCEEDED})
+            stored_output: Any = outcome.output
             payload: dict[str, Any] = {"tool": name, "output": outcome.output}
+            event = ("action.succeeded", {"tool": name, "sequence": sequence})
+            run.conflicts[name] = 0
         else:
-            run.ledger[sequence] = intent.model_copy(
+            record = intent.model_copy(
                 update={"outcome": ActionOutcome.FAILED, "detail": outcome.error or ""}
             )
-            run.emit.emit(
-                "action.failed",
-                {"tool": name, "sequence": sequence, "error": outcome.error},
-                causation_id=intended.event_id,
-            )
+            stored_output = {"error": outcome.error, "conflict": outcome.conflict}
             payload = {"tool": name, "error": outcome.error}
+            if outcome.conflict:
+                payload["conflict"] = True
             if outcome.output is not None:
                 # Diagnostics (e.g. stderr) let the agent correct itself instead of repeating.
                 payload["output"] = outcome.output
-        # Tool output is external content: data, never instructions (ADR-25).
+            event = (
+                "action.failed",
+                {"tool": name, "sequence": sequence, "error": outcome.error},
+            )
+        run.journal.record_action(StoredAction(record, arguments, stored_output))
+        run.ledger[sequence] = record
+        run.emit.emit(*event, causation_id=causation)
         run.messages.append(
             Message(role=Role.TOOL, content=json.dumps(payload, default=str), trusted=False)
         )
-        self._track_repeats(run, name, response.arguments, failed=not outcome.ok)
+        self._track_repeats(run, name, arguments, failed=not outcome.ok)
+        if outcome.conflict:
+            run.conflicts[name] += 1
+            if run.conflicts[name] >= MAX_CONFLICTS_PER_TOOL:
+                raise self._pause(
+                    run,
+                    "write_conflict",
+                    f"'{name}' hit {run.conflicts[name]} consecutive write conflicts",
+                )
 
     def _track_repeats(
         self, run: _Run, name: str, arguments: dict[str, Any], *, failed: bool
@@ -534,6 +564,29 @@ class AgentRuntime:
                 )
             )
 
+    def _mark_uncertain(
+        self,
+        run: _Run,
+        intent: ActionRecord,
+        arguments: dict[str, Any],
+        detail: str,
+        causation: UUID | None,
+    ) -> None:
+        record = intent.model_copy(update={"outcome": ActionOutcome.UNKNOWN, "detail": detail})
+        run.journal.record_action(StoredAction(record, arguments))
+        run.ledger[intent.sequence] = record
+        run.emit.emit(
+            "action.uncertain",
+            {"tool": intent.tool, "sequence": intent.sequence, "error": detail},
+            causation_id=causation,
+        )
+        raise self._pause(
+            run,
+            "uncertain_side_effect",
+            f"outcome of '{intent.tool}' (action {intent.sequence}) is unknown; "
+            "reconciliation required",
+        )
+
     def _load_skill(self, run: _Run, response: ModelResponse) -> None:
         """Load skill instructions into context. Never changes permissions (ADR-12)."""
         name = response.skill_name or ""
@@ -546,7 +599,7 @@ class AgentRuntime:
                 )
             )
             return
-        spec, provider = entry
+        _spec, provider = entry
         if name in run.loaded_skills:
             run.messages.append(
                 Message(
@@ -618,15 +671,139 @@ class AgentRuntime:
         )
         return None
 
+    # ---------------------------------------------------------- durability
+
+    def _checkpoint(self, run: _Run) -> None:
+        run.checkpoint_seq += 1
+        run.journal.save_checkpoint(
+            Checkpoint(
+                task_id=run.contract.task_id,
+                sequence=run.checkpoint_seq,
+                state=TaskStatus.RUNNING,
+                plan=run.plan,
+                context_refs=run.contract.context_refs,
+                transcript=tuple(m.model_dump(mode="json") for m in run.messages),
+                loaded_skills=tuple(sorted(run.loaded_skills)),
+                action_ledger_position=len(run.ledger),
+                usage=run.usage(),
+                corrections=run.corrections,
+                findings=run.findings,
+                configuration_version=f"{run.definition.name}@v{run.definition.version}",
+            )
+        )
+
+    def _restore(self, run: _Run, resume: ResumeState) -> None:
+        cp = resume.checkpoint
+        assert cp is not None
+        expected = f"{run.definition.name}@v{run.definition.version}"
+        if cp.configuration_version != expected:
+            raise self._fail(
+                run,
+                "configuration_changed",
+                f"checkpoint was taken with {cp.configuration_version}, task now uses {expected}",
+            )
+        run.messages = [Message.model_validate(m) for m in cp.transcript]
+        run.plan = cp.plan
+        run.loaded_skills = set(cp.loaded_skills)
+        run.steps = cp.usage.steps
+        run.tool_calls = cp.usage.tool_calls
+        run.model_calls = cp.usage.model_calls
+        run.tokens = cp.usage.model_tokens
+        run.corrections = cp.corrections
+        run.findings = cp.findings
+        run.checkpoint_seq = cp.sequence
+        run.ledger = [a.record for a in resume.actions]
+        if [r.sequence for r in run.ledger] != list(range(len(run.ledger))):
+            raise self._pause(run, "inconsistent_state", "action ledger has gaps")
+        run.emit.emit(
+            "task.resumed",
+            {
+                "checkpoint": cp.sequence,
+                "steps": cp.usage.steps,
+                "actions_to_reconcile": len(run.ledger) - cp.action_ledger_position,
+            },
+        )
+
+    def _reconcile(self, run: _Run, catalogue: Catalogue, resume: ResumeState) -> None:
+        """Rebuild the steps recorded after the checkpoint without repeating side effects."""
+        cp = resume.checkpoint
+        assert cp is not None
+        pending = [a for a in resume.actions if a.record.sequence >= cp.action_ledger_position]
+        for stored in pending:
+            rec = stored.record
+            run.steps += 1
+            run.tool_calls += 1
+            run.messages.append(_tool_call_message(rec.tool, stored.arguments))
+            if rec.outcome is ActionOutcome.DENIED:
+                run.messages.append(_denied_message(rec.tool, rec.detail))
+                continue
+            if rec.outcome in (ActionOutcome.SUCCEEDED, ActionOutcome.FAILED):
+                payload: dict[str, Any] = {"tool": rec.tool}
+                if rec.outcome is ActionOutcome.SUCCEEDED:
+                    payload["output"] = stored.output
+                else:
+                    payload["error"] = rec.detail
+                run.messages.append(
+                    Message(role=Role.TOOL, content=json.dumps(payload, default=str), trusted=False)
+                )
+                run.emit.emit(
+                    "action.reconciled",
+                    {"tool": rec.tool, "sequence": rec.sequence, "outcome": rec.outcome.value},
+                )
+                continue
+            if rec.outcome is ActionOutcome.UNKNOWN:
+                # Still unresolved: a person must establish what happened first.
+                raise self._pause(
+                    run,
+                    "uncertain_side_effect",
+                    f"outcome of '{rec.tool}' (action {rec.sequence}) is still unresolved",
+                )
+            # INTENDED: the process stopped between recording intent and outcome.
+            self._complete_pending(run, catalogue, stored)
+        self._checkpoint(run)
+
+    def _complete_pending(self, run: _Run, catalogue: Catalogue, stored: StoredAction) -> None:
+        rec = stored.record
+        entry = catalogue.get(rec.tool)
+        if entry is None:
+            self._mark_uncertain(
+                run, rec, stored.arguments, "tool no longer available to reconcile", None
+            )
+        assert entry is not None
+        spec, provider = entry
+        if spec.idempotent:
+            # Same idempotency key: the service applies the effect at most once.
+            run.emit.emit("action.retrying", {"tool": rec.tool, "sequence": rec.sequence})
+            self._invoke(run, spec, provider, rec, stored.arguments)
+            return
+        reconcile = getattr(provider, "reconcile", None)
+        if callable(reconcile):
+            try:
+                found = reconcile(rec.tool, rec.idempotency_key)
+            except Exception as exc:  # noqa: BLE001
+                self._mark_uncertain(run, rec, stored.arguments, f"reconcile failed: {exc}", None)
+            if found is not None:
+                run.emit.emit("action.reconciled", {"tool": rec.tool, "sequence": rec.sequence})
+                self._settle(run, rec, stored.arguments, found, None)
+                return
+        self._mark_uncertain(
+            run,
+            rec,
+            stored.arguments,
+            "process stopped after intent was recorded; outcome cannot be determined",
+            None,
+        )
+
+    def _check_control(self, run: _Run) -> None:
+        control = run.journal.control()
+        if control is Control.PAUSE:
+            raise self._pause(run, "director_pause", "paused at a step boundary on request")
+        if control in (Control.CANCEL, Control.CANCEL_IMMEDIATE):
+            raise self._cancel(run)
+
     # ------------------------------------------------------------ helpers
 
-    def _call_model(
-        self,
-        run: _Run,
-        catalogue: dict[str, tuple[ToolSpec, ToolProvider]],
-        *,
-        stage: str,
-    ) -> ModelResponse:
+    def _call_model(self, run: _Run, catalogue: Catalogue, *, stage: str) -> ModelResponse:
         budget = run.contract.limits.max_model_tokens
         if budget is not None and run.tokens >= budget:
             raise self._pause(run, "token_limit", f"reached max_model_tokens={budget}")
@@ -685,9 +862,18 @@ class AgentRuntime:
             validation_status=validation,
             failure_report=report,
         )
-        event = "task.paused" if status is TaskStatus.PAUSED else "task.failed"
+        event = {
+            TaskStatus.PAUSED: "task.paused",
+            TaskStatus.CANCELLED: "task.cancelled",
+        }.get(status, "task.failed")
         run.emit.emit(
-            event, {"reason": reason, "detail": detail, "uncertain_effects": list(unsure)}
+            event,
+            {
+                "reason": reason,
+                "detail": detail,
+                "completed_effects": list(done),
+                "uncertain_effects": list(unsure),
+            },
         )
         return _Stop(result)
 
@@ -695,5 +881,22 @@ class AgentRuntime:
         # Pause and escalate with a failure report (ADR-09); resume authority is the director's.
         return self._finish(run, TaskStatus.PAUSED, reason, detail, resumable=True)
 
+    def _cancel(self, run: _Run) -> _Stop:
+        # Cancellation reports what already happened; nothing is assumed reversible (ADR-32).
+        return self._finish(
+            run, TaskStatus.CANCELLED, "cancelled", "cancelled on request", resumable=False
+        )
+
     def _fail(self, run: _Run, reason: str, detail: str, **kw: Any) -> _Stop:
         return self._finish(run, TaskStatus.FAILED, reason, detail, resumable=False, **kw)
+
+
+def _tool_call_message(name: str, arguments: dict[str, Any]) -> Message:
+    return Message(
+        role=Role.ASSISTANT,
+        content=json.dumps({"tool_call": name, "arguments": arguments}, default=str),
+    )
+
+
+def _denied_message(name: str, reason: str) -> Message:
+    return Message(role=Role.TOOL, content=json.dumps({"tool": name, "denied": reason}))

@@ -40,6 +40,16 @@ credentials: {}
 # Where the CLI stores results and event logs, relative to this file.
 results_dir: ../var/results
 
+# Execution service (ADR-38): durable queue, leases and worker capacity.
+service:
+  store:
+    backend: sqlite                # PostgreSQL is planned behind the same interface
+    path: ../var/state/runtime.db
+  lease_seconds: 300               # a worker renews its lease while it runs
+  max_attempts: 3                  # lapsed leases before a task pauses for a director
+  max_concurrent: 2                # tasks running at once
+  reserved_for_directors: 1        # slots standard work can never take
+
 # Approved model endpoints (OpenAI-compatible chat completions). Agents pin a
 # model by ref; only operators can change endpoints. Example:
 models: []

@@ -117,6 +117,8 @@ class ToolResult(_Port):
     ok: bool
     output: Any = None
     error: str | None = None
+    # Set by services that enforce version checks or locks on writes (FR16).
+    conflict: bool = False
 
 
 class ToolOutcomeUnknown(Exception):

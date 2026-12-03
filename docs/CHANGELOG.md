@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0] — Unreleased — Phase 3: durable execution and scheduling
+### Added
+- `Journal` port in the core loop: intent before every tool call, outcome after, checkpoints at step boundaries, director controls read between steps.
+- Resume from the last checkpoint with action reconciliation: idempotent retries with the same key, provider reconciliation, otherwise escalation.
+- `TaskStore` interface and `SQLiteTaskStore` (migrations, WAL, fenced leases, event journal), with a conformance suite for a future PostgreSQL store.
+- `ExecutionService`: priority queue, director capacity reservation, lease heartbeat, lapsed-lease recovery, pause, cancel (graceful or immediate), resume with budget extensions, uncertain-action resolution, write-conflict escalation.
+- New attempts remove worker containers left by a crashed attempt of the same task.
+- CLI: `submit`, `work`, `tasks`, `pause`, `cancel`, `resume`, `resolve`, `priority`; `show` reads the store.
+- `service:` section in `runtime.yaml`.
+- ADR-38.
+### Changed
+- Checkpoints carry the transcript, usage, findings and loaded skills instead of remaining-budget fields.
+- Cancelled results now require a failure report.
+
 ## [0.3.0] — Unreleased — Real LLM integration (standalone increment)
 ### Added
 - `OpenAICompatibleModelAdapter`: chat-completions adapter with a strict JSON reply protocol for `plan`, `tool_call`, `load_skill` and `final`; one bounded format-repair retry; typed errors for connection failures, timeouts, HTTP errors, malformed or truncated replies and identity mismatches.

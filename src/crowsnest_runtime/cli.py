@@ -5,6 +5,16 @@
     crowsnest-runtime run TASK  [-c runtime.yaml] [--json]
     crowsnest-runtime show RESULT|TASK_ID [-c runtime.yaml] [--json] [--events]
 
+Durable execution service (ADR-38):
+
+    crowsnest-runtime submit TASK [--director]       queue a task, print its id
+    crowsnest-runtime work [--once] [--max N]        run queued tasks
+    crowsnest-runtime tasks [--status S]             list tasks in the store
+    crowsnest-runtime pause|cancel TASK_ID [--immediate]
+    crowsnest-runtime resume TASK_ID [--extra-steps N] [--extra-tool-calls N] [--extra-tokens N]
+    crowsnest-runtime resolve TASK_ID SEQ succeeded|failed --by NAME --note TEXT
+    crowsnest-runtime priority TASK_ID low|normal|high|urgent
+
 Exit codes: 0 success/completed, 1 failed or invalid, 2 paused (needs a director),
 3 cancelled.
 """
@@ -20,8 +30,7 @@ from uuid import UUID
 
 from .adapters.sinks import FanOutEventSink, InMemoryEventSink, JsonlEventSink
 from .config import ConfigError, load_config, load_task
-from .core.contracts import Result, TaskStatus
-from .core.loop import AgentRuntime
+from .core.contracts import Priority, Result, TaskStatus
 
 DEFAULT_CONFIG = "config/runtime.yaml"
 EXIT = {
@@ -126,16 +135,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     results = cfg.resolve(cfg.runtime.results_dir)
     results.mkdir(parents=True, exist_ok=True)
     events_path = results / f"{task.task_id}.events.jsonl"
-    memory = InMemoryEventSink()
-    broker = cfg.build_credential_broker()
-    runtime = AgentRuntime(
-        registry=cfg.registry,
-        models=cfg.build_model_router(broker),
-        skills=cfg.build_skills(),
-        environment=cfg.build_environment(),
-        events=FanOutEventSink(JsonlEventSink(events_path), memory),
-        global_policy=cfg.global_policy,
-    )
+    runtime = cfg.build_runtime(FanOutEventSink(JsonlEventSink(events_path), InMemoryEventSink()))
     if not args.json:
         _err(
             f"running task {task.task_id} with "
@@ -155,36 +155,162 @@ def cmd_run(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------- show
 
 
-def _locate(ref: str, args: argparse.Namespace) -> Path:
-    path = Path(ref)
-    if path.is_file():
-        return path
+def _task_id(ref: str) -> UUID:
     try:
-        UUID(ref)
+        return UUID(ref)
     except ValueError:
-        raise ConfigError(f"{ref} is neither a result file nor a task id") from None
-    cfg = load_config(args.config)
-    candidate = cfg.resolve(cfg.runtime.results_dir) / f"{ref}.result.json"
-    if not candidate.is_file():
-        raise ConfigError(f"no stored result for task {ref}")
-    return candidate
+        raise ConfigError(f"{ref} is not a task id") from None
 
 
 def cmd_show(args: argparse.Namespace) -> int:
-    path = _locate(args.result, args)
-    result = Result.model_validate_json(path.read_text(encoding="utf-8"))
+    path = Path(args.result)
+    events: list[dict[str, Any]] = []
+    if path.is_file():
+        result = Result.model_validate_json(path.read_text(encoding="utf-8"))
+        events_file = path.with_name(path.name.replace(".result.json", ".events.jsonl"))
+    else:
+        task_id = _task_id(args.result)
+        cfg = load_config(args.config)
+        candidate = cfg.resolve(cfg.runtime.results_dir) / f"{task_id}.result.json"
+        events_file = candidate.with_name(f"{task_id}.events.jsonl")
+        if candidate.is_file():
+            result = Result.model_validate_json(candidate.read_text(encoding="utf-8"))
+        else:
+            # Not a direct run: look in the execution service's store.
+            store = cfg.build_store()
+            try:
+                record = store.get(task_id)
+                events = [e.model_dump(mode="json") for e in store.events(task_id)]
+            except Exception:  # noqa: BLE001
+                raise ConfigError(f"no stored result for task {task_id}") from None
+            finally:
+                store.close()
+            if record.result is None:
+                _out(f"task:        {record.task_id}\nstatus:      {record.status.value}")
+                return 0
+            result = record.result
     if args.json:
         _out(result.model_dump_json(indent=2))
     else:
         _print_result(result)
     if args.events:
-        events = path.with_name(path.name.replace(".result.json", ".events.jsonl"))
-        if events.is_file():
+        if not events and events_file.is_file():
+            lines = events_file.read_text(encoding="utf-8").splitlines()
+            events = [json.loads(line) for line in lines]
+        if events:
             _out("\nevents:")
-            for line in events.read_text(encoding="utf-8").splitlines():
-                e = json.loads(line)
+            for e in events:
                 _out(f"  {e['sequence']:>3}  {e['timestamp']}  {e['event_type']}")
     return EXIT.get(result.status, 1)
+
+
+# -------------------------------------------------------------------- service
+
+
+def _service(args: argparse.Namespace, *, runtime: bool = False):
+    from .service import ExecutionService, StoreEventSink
+
+    cfg = load_config(args.config)
+    store = cfg.build_store()
+    rt = cfg.build_runtime(StoreEventSink(store)) if runtime else None
+    return ExecutionService(
+        store,
+        rt,  # type: ignore[arg-type]
+        settings=cfg.service_settings(),
+        worker_id=getattr(args, "worker_id", None),
+    )
+
+
+def _print_record(rec: Any) -> None:
+    reason = f" ({rec.status_reason})" if rec.status_reason else ""
+    _out(
+        f"{rec.task_id}  {rec.status.value}{reason}  priority={rec.priority.name.lower()}  "
+        f"{rec.contract.agent_definition}@v{rec.contract.agent_definition_version}"
+    )
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    task = load_task(args.task)
+    svc = _service(args)
+    cfg = load_config(args.config)
+    cfg.registry.get(task.agent_definition, task.agent_definition_version)
+    rec = svc.submit(task, "director" if args.director else "standard")
+    svc.store.close()
+    _out(str(rec.task_id))
+    return 0
+
+
+def cmd_work(args: argparse.Namespace) -> int:
+    svc = _service(args, runtime=True)
+    try:
+        done = svc.drain(1 if args.once else args.max)
+    finally:
+        svc.store.close()
+    for rec in done:
+        _print_record(rec)
+    if not done:
+        _err("nothing to run")
+    return 0
+
+
+def cmd_tasks(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    status = TaskStatus(args.status) if args.status else None
+    for rec in svc.store.list_tasks(status):
+        _print_record(rec)
+    svc.store.close()
+    return 0
+
+
+def _control(args: argparse.Namespace, action) -> int:
+    from .state import StoreError
+
+    svc = _service(args)
+    try:
+        rec = action(svc, _task_id(args.task_id))
+    except StoreError as exc:
+        _err(f"error: {exc}")
+        return 1
+    finally:
+        svc.store.close()
+    if rec is not None:
+        _print_record(rec)
+    return 0
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    return _control(args, lambda svc, tid: svc.pause(tid))
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    return _control(args, lambda svc, tid: svc.cancel(tid, immediate=args.immediate))
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    from .state import BudgetExtension
+
+    try:
+        ext = BudgetExtension(args.extra_steps, args.extra_tool_calls, args.extra_tokens)
+    except ValueError as exc:
+        _err(f"error: {exc}")
+        return 1
+    return _control(args, lambda svc, tid: svc.resume(tid, ext))
+
+
+def cmd_priority(args: argparse.Namespace) -> int:
+    level = Priority[args.level.upper()]
+    return _control(args, lambda svc, tid: svc.reprioritise(tid, level))
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    def resolve(svc, tid):
+        stored = svc.resolve(tid, args.sequence, args.outcome, resolved_by=args.by, note=args.note)
+        _out(
+            f"action {stored.record.sequence} ({stored.record.tool}): {stored.record.outcome.value}"
+        )
+        return None
+
+    return _control(args, resolve)
 
 
 def _short(value: Any, limit: int = 400) -> str:
@@ -250,6 +376,55 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--events", action="store_true", help="also print the event timeline")
     p.set_defaults(func=cmd_show)
+
+    p = with_config(sub.add_parser("submit", help="queue a task in the execution service"))
+    p.add_argument("task", help="task YAML file")
+    p.add_argument("--director", action="store_true", help="use reserved director capacity")
+    p.set_defaults(func=cmd_submit)
+
+    p = with_config(sub.add_parser("work", help="run queued tasks as a worker"))
+    p.add_argument("--once", action="store_true", help="run at most one task")
+    p.add_argument("--max", type=int, default=None, help="run at most N tasks")
+    p.add_argument("--worker-id", default=None)
+    p.set_defaults(func=cmd_work)
+
+    p = with_config(sub.add_parser("tasks", help="list tasks in the store"))
+    p.add_argument("--status", choices=[s.value for s in TaskStatus])
+    p.set_defaults(func=cmd_tasks)
+
+    for name, func, text in (
+        ("pause", cmd_pause, "pause a task at its next step boundary"),
+        ("cancel", cmd_cancel, "cancel a task"),
+    ):
+        p = with_config(sub.add_parser(name, help=text))
+        p.add_argument("task_id")
+        if name == "cancel":
+            p.add_argument(
+                "--immediate", action="store_true", help="stop before any further action"
+            )
+        p.set_defaults(func=func)
+
+    p = with_config(sub.add_parser("resume", help="resume a paused task"))
+    p.add_argument("task_id")
+    p.add_argument("--extra-steps", type=int, default=0)
+    p.add_argument("--extra-tool-calls", type=int, default=0)
+    p.add_argument("--extra-tokens", type=int, default=0)
+    p.set_defaults(func=cmd_resume)
+
+    p = with_config(
+        sub.add_parser("resolve", help="record the real outcome of an uncertain action")
+    )
+    p.add_argument("task_id")
+    p.add_argument("sequence", type=int)
+    p.add_argument("outcome", choices=["succeeded", "failed"])
+    p.add_argument("--by", required=True, help="who established the outcome")
+    p.add_argument("--note", required=True, help="evidence for the outcome")
+    p.set_defaults(func=cmd_resolve)
+
+    p = with_config(sub.add_parser("priority", help="change a task's priority"))
+    p.add_argument("task_id")
+    p.add_argument("level", choices=[p.name.lower() for p in Priority])
+    p.set_defaults(func=cmd_priority)
     return parser
 
 

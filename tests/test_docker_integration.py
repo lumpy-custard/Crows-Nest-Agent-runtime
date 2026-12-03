@@ -129,3 +129,24 @@ def test_python_via_stdin(env):
     out = tool.invoke("terminal.python", {"code": code}, uuid.uuid4().hex).output
     assert out["exit_code"] == 0, out
     assert out["stdout"].strip() == '1 it\'s "ok"'
+
+
+def test_stale_worker_of_same_task_is_reaped(tmp_path):
+    wm = WorkspaceManager(tmp_path / "ws")
+    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE)
+    task_id = f"t-{uuid.uuid4().hex[:8]}"
+
+    def workers() -> list[str]:
+        return subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"label=io.crowsnest.runtime.task_id={task_id}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+
+    provider.provision(EnvironmentRequest(task_id=task_id, attempt_id=uuid.uuid4().hex))
+    assert len(workers()) == 1  # left running, as if its process had died
+    fresh = provider.provision(EnvironmentRequest(task_id=task_id, attempt_id=uuid.uuid4().hex))
+    assert len(workers()) == 1
+    fresh.close()
+    assert workers() == []

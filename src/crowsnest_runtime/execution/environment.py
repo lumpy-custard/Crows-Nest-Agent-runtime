@@ -88,6 +88,11 @@ class ContainerEnvironmentProvider:
         self._max_output = max_output
 
     def provision(self, request: EnvironmentRequest) -> ContainerEnvironment:
+        # This attempt holds the task's lease, so any worker still labelled with
+        # the task belongs to an attempt that died or lost its lease (ADR-38).
+        reap = getattr(self._backend, "reap", None)
+        if callable(reap):
+            reap(request.task_id)
         ws = self._workspaces.create(request.task_id, request.attempt_id, request.shared_workspaces)
         mounts = [
             Mount(source=ws.work, target="/workspace", read_only=False),

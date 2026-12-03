@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = """
 agents_dir: agents
 results_dir: results
+service: {{store: {{path: state/rt.db}}}}
 models:
   - ref: {{provider: gateway, name: logical-model}}
     base_url: {base_url}
@@ -187,3 +188,115 @@ def test_workspace_write_refuses_symlink_target(files):
     (root / "out" / "evil").symlink_to(root / "secret.txt")
     assert tool.invoke("output.write", {"path": "/out/evil", "content": "x"}, "k").ok is False
     assert (root / "secret.txt").read_text() == "host secret"
+
+
+# --- execution service commands ----------------------------------------------------
+
+
+def test_service_commands_end_to_end(project, capsys):
+    with StubServer(_replies()) as srv:
+        p = project(srv.base_url)
+        cfg = str(p / "runtime.yaml")
+        assert main(["submit", str(p / "task.yaml"), "-c", cfg]) == 0
+        task_id = capsys.readouterr().out.strip()
+        assert (p / "state" / "rt.db").is_file()
+
+        assert main(["tasks", "-c", cfg, "--status", "queued"]) == 0
+        assert task_id in capsys.readouterr().out
+        assert main(["priority", task_id, "urgent", "-c", cfg]) == 0
+        assert "priority=urgent" in capsys.readouterr().out
+
+        assert main(["work", "--once", "-c", cfg]) == 0
+        assert f"{task_id}  completed" in capsys.readouterr().out
+        assert main(["work", "-c", cfg]) == 0
+        assert "nothing to run" in capsys.readouterr().err
+
+    assert main(["show", task_id, "-c", cfg, "--events"]) == 0
+    out = capsys.readouterr().out
+    assert "greeting: hello" in out and "task.completed" in out
+
+    # Controls on a finished task are refused cleanly.
+    assert main(["pause", task_id, "-c", cfg]) == 1
+    assert "already completed" in capsys.readouterr().err
+    assert main(["resume", task_id, "-c", cfg, "--extra-steps", "-1"]) == 1
+    assert main(["resolve", task_id, "0", "failed", "--by", "op", "--note", "n", "-c", cfg]) == 1
+
+
+def test_service_cancel_and_pause_queued(project, capsys):
+    p = project("http://127.0.0.1:9/v1")
+    cfg = str(p / "runtime.yaml")
+    ids = []
+    for _ in range(2):
+        main(["submit", str(p / "task.yaml"), "-c", cfg])
+        ids.append(capsys.readouterr().out.strip())
+    assert main(["cancel", ids[0], "-c", cfg]) == 0
+    assert "cancelled" in capsys.readouterr().out
+    assert main(["pause", ids[1], "-c", cfg]) == 0
+    assert "paused (director_pause)" in capsys.readouterr().out
+    assert main(["resume", ids[1], "-c", cfg]) == 0
+    assert "queued (resumed)" in capsys.readouterr().out
+    assert main(["show", ids[1], "-c", cfg]) == 0
+    assert "status:      queued" in capsys.readouterr().out
+
+
+def test_worker_killed_mid_task_is_resumed_by_next_worker(project):
+    """SIGKILL a real worker process mid-task; a second worker resumes it after the lease lapses."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    from crowsnest_runtime.state import SQLiteTaskStore
+
+    reached_act = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def handler(body):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 200, completion(json.dumps({"kind": "plan", "plan": ["greet"]})), {}
+        if calls["n"] == 2:
+            reached_act.set()
+            release.wait(30)  # the worker is killed while waiting for this reply
+            return 500, {"error": "gone"}, {}
+        return (
+            200,
+            completion(json.dumps({"kind": "final", "deliverables": {"greeting": "hi"}})),
+            {},
+        )
+
+    with StubServer(handler) as srv:
+        p = project(srv.base_url)
+        (p / "runtime.yaml").write_text(
+            (p / "runtime.yaml")
+            .read_text()
+            .replace(
+                "service: {store: {path: state/rt.db}}",
+                "service: {store: {path: state/rt.db}, lease_seconds: 3}",
+            )
+        )
+        cfg = str(p / "runtime.yaml")
+        assert main(["submit", str(p / "task.yaml"), "-c", cfg]) == 0
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+        cmd = [sys.executable, "-m", "crowsnest_runtime", "work", "--once", "-c", cfg]
+        first = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert reached_act.wait(30), "worker never reached the act stage"
+            first.send_signal(signal.SIGKILL)
+            first.wait(10)
+        finally:
+            release.set()
+        time.sleep(3.5)  # let the dead worker's lease lapse
+        second = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        assert "completed" in second.stdout, second.stderr
+
+    store = SQLiteTaskStore(p / "state" / "rt.db")
+    [rec] = store.list_tasks()
+    types = [e.event_type for e in store.events(rec.task_id)]
+    store.close()
+    assert rec.status.value == "completed" and rec.attempts == 2
+    assert types.count("task.received") == 2 and "task.resumed" in types
+    assert rec.result.deliverables == {"greeting": "hi"}

@@ -13,6 +13,9 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 3 status
+Implemented (ADR-38): journal port, checkpoints and resume reconciliation in the core; SQLite task store behind a PostgreSQL-ready interface and conformance suite; execution service with fenced leases, heartbeat, lapsed-lease recovery, priority queue, director capacity reservation, pause/cancel/resume with budget extensions, uncertain-action resolution; CLI commands. Exit gate evidence: crash tests at every tool boundary and a real SIGKILL test; no duplicate effects for idempotent or reconcilable tools; uncertain outcomes escalate and block resume until resolved; priority and reservation contention tested.
+
 ### Standalone increment: real LLM integration (after Phase 2)
 OpenAI-compatible model adapter, standalone CLI, `terminal.python`, workspace file tools and a no-progress loop guard (ADR-37). Independent of Phase 3. Exit gate: existing automated and Docker tests pass; adapter and CLI tests pass; invalid replies cannot bypass runtime controls; no credential exposure; no leftover workers; at least one genuine autonomous assignment completes with independently verified figures (see `tests/test_live_inference.py`).
 
