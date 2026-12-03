@@ -100,6 +100,13 @@ Persist action intent before external invocation. Use stable idempotency keys fo
 
 Containers are disposable; reconstruct from pinned image, durable checkpoints and authorised workspace artefacts. Arbitrary in-memory process state is not guaranteed recoverable; checkpoint at safe boundaries. Enforce filesystem/network/resource isolation and deny host socket/credential mounts. Use separate policy gates before consequential side effects; retrospective result review is insufficient for high-risk actions.
 
+## Crows Nest integration (ADR-41)
+- The runtime is a generic Backbone service (`service.yaml`, `service/agent-runtime`). No Backbone code knows about it.
+- Directors delegate by events (`agent-runtime.task.requested`, `task.control-requested`, `human-input.provided`). Backbone delivers them to the intake endpoint, which records each delivery once, maps the source service to a director, and lets directors act only on their own tasks.
+- Milestones, results, escalations and questions are published to Backbone as canonical envelopes from a durable cursor over the runtime's journal, at least once and deduplicated by event id. Trace records follow each attempt.
+- Crows Nest service capabilities (such as Librarian retrieval, or memory proposals staged in Librarian) are gated tools. Each call is Broker-authorised and invoked in the task's trace.
+- Credentials come from Vault-rendered files or the environment. mTLS identity comes from configured certificate files.
+
 ## Validation and approvals (ADR-39)
 - Results pass deterministic checks (presence and an optional output schema), then independent review when the risk class asks for it. The reviewer is a validator-role agent run as a separate child task. It has no tools, sees the candidate as untrusted data, and answers in a strict verdict schema. If review is unavailable, the task fails.
 - Deficiencies drive bounded correction cycles.

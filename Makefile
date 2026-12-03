@@ -1,4 +1,4 @@
-.PHONY: test lint worker-image test-docker
+.PHONY: test lint worker-image test-docker certify
 
 test:
 	python3 -m pytest -q
@@ -11,3 +11,8 @@ worker-image:
 
 test-docker: worker-image
 	CROWSNEST_DOCKER_TESTS=1 python3 -m pytest -q tests/test_docker_integration.py
+
+# Backbone's build-time compatibility runner, read-only against a Backbone checkout
+# (CROWSNEST_BACKBONE_REF, default ../Crows-Nest-Backbone).
+certify:
+	CROWSNEST_CERTIFY=1 python3 -m pytest -q tests/test_service_contract.py

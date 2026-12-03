@@ -1,0 +1,43 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000002",
+  "event_type": "agent-runtime.task.completed",
+  "event_version": 1,
+  "occurred_at": "2026-12-03T09:00:00+00:00",
+  "recorded_at": "2026-12-03T09:00:00+00:00",
+  "trace_id": "00000000-0000-4000-8000-0000000000cc",
+  "correlation_id": "00000000-0000-4000-8000-0000000000cc",
+  "causation_id": null,
+  "source": {
+    "service": "agent-runtime",
+    "instance": null,
+    "trust_zone": "restricted"
+  },
+  "subject": {
+    "type": "agent-runtime.task",
+    "id": "00000000-0000-4000-8000-0000000000aa"
+  },
+  "security": {
+    "classification": "internal",
+    "contains_pii": false,
+    "internet_egress": false
+  },
+  "payload": {
+    "task_id": "00000000-0000-4000-8000-0000000000aa",
+    "actor_id": "agent:researcher@v1",
+    "attempt_id": "00000000-0000-4000-8000-0000000000ee",
+    "validation_status": "passed",
+    "deliverables": {
+      "summary": "12 invoices, 4 discrepancies [doc-1]."
+    },
+    "findings": [],
+    "usage": {
+      "steps": 3,
+      "tool_calls": 1,
+      "model_tokens": 900
+    }
+  },
+  "metadata": {
+    "runtime_event_type": "task.completed",
+    "runtime_sequence": 1
+  }
+}

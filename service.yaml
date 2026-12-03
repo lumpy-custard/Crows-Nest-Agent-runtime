@@ -1,0 +1,83 @@
+# Build-time declaration for the Crows Nest Service Contract (crowsnest-core
+# 1.0.0-rc.1). A proposal only: production registration, workload enrollment,
+# Broker grants and event permissions are granted in the environment's
+# production component manifest, never here (ADR-41).
+apiVersion: crowsnest.io/v1alpha1
+kind: ServiceManifest
+metadata:
+  id: agent-runtime
+  name: Crow's Nest Generic Agent Runtime
+  version: 0.6.0
+  owner: first-party
+spec:
+  serviceContract:
+    id: crowsnest-core
+    version: 1.0.0-rc.1
+  securityLevelRequested: CN-S3
+  standards:
+    - id: crowsnest-core
+      version: 1.0.0-rc.1
+    - id: security-baseline
+      version: 1.0.0-rc.1
+    - id: container-runtime
+      version: 1.0.0-rc.1
+    - id: data-handling
+      version: 1.0.0-rc.1
+  identity:
+    workloadId: service/agent-runtime
+    enrollmentRequired: true
+    mtlsRequiredInProduction: true
+  # The runtime offers no synchronous capabilities: directors delegate through events.
+  capabilities: []
+  data:
+    stores:
+      - id: agent-runtime-state
+        type: sqlite-3
+        purpose: task queue, leases, action ledger, checkpoints, event journal, definition registry and integration cursors (PostgreSQL planned)
+      - id: agent-runtime-workspaces
+        type: filesystem
+        purpose: per-task scoped workspaces and retained outputs of isolated workers
+    consumes: [internal_operational_data, confidential_business_data]
+    emits: [internal_operational_data, confidential_business_data]
+  network:
+    inbound:
+      - purpose: backbone-event-delivery-and-health
+        port: 8090
+        protocol: tcp
+    outbound:
+      - purpose: crowsnest-backbone-events-and-tracing
+        destinationClass: crowsnest-backbone
+        required: true
+      - purpose: governed-capability-broker
+        destinationClass: crowsnest-capability-broker
+        required: false
+      - purpose: declared-crowsnest-services
+        destinationClass: crowsnest-service
+        required: false
+      - purpose: configured-agent-model
+        destinationClass: configured-llm-api
+        required: true
+  events:
+    consumes:
+      - agent-runtime.task.requested
+      - agent-runtime.task.control-requested
+      - agent-runtime.human-input.provided
+      - agent-runtime.approval.decided
+    emits:
+      - agent-runtime.task.started
+      - agent-runtime.task.completed
+      - agent-runtime.task.failed
+      - agent-runtime.task.cancelled
+      - agent-runtime.task.paused
+      - agent-runtime.task.rejected
+      - agent-runtime.approval.requested
+      - agent-runtime.human-input.requested
+      - agent-runtime.request.rejected
+  runtime:
+    containerRequired: true
+    runAsNonRoot: true
+    readOnlyRootFilesystemSupported: true
+    writablePaths: [/tmp, /var/lib/crowsnest-runtime]
+  secrets:
+    embeddedSecretsAllowed: false
+    runtimeProvider: vault-or-orchestrator

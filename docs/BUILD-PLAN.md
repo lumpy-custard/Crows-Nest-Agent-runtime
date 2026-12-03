@@ -13,6 +13,13 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 5 status
+Implemented (ADR-41), without changes to existing services. Exit gate evidence:
+- `tests/test_crowsnest_e2e.py` drives the runtime over HTTP exactly as Backbone delivers. It covers delegation with Librarian retrieval through the Broker, validation correction, escalation for approval, a question relayed by the director, cancellation and recovery after a worker dies. Every envelope and trace is validated against the real Backbone schemas.
+- `tests/test_serve.py` runs the `serve` process from YAML with a Vault-style secret file.
+- `make certify` passes Backbone's `tools/test-service`.
+- Remaining: governed registration and grants, the Interface Agent client change, and authenticated Backbone delivery. See ADR-41.
+
 ### Phase 4 status
 Implemented (ADR-39, ADR-40). Exit gate evidence:
 - Failed validation cannot silently pass. Deterministic and schema checks run first, then independent review; unavailable or contradictory review fails closed; correction is bounded.

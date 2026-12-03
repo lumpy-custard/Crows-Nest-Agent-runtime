@@ -98,6 +98,43 @@ class PolicyConfig(_Strict):
         )
 
 
+class IntegrationConfig(_Strict):
+    """Crows Nest integration (ADR-41). Everything is off unless configured."""
+
+    # Publish milestones, results, escalations and traces to Backbone.
+    backbone: Any = None
+    # Receive director requests delivered by Backbone.
+    intake: Any = None
+    # Crows Nest service capabilities offered to agents as gated tools.
+    capabilities: Any = None
+    # Offer agents the human.request tool (questions to the requesting person).
+    human_requests: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _typed(cls, data: Any) -> Any:
+        # Imported lazily: the integration package is optional at import time.
+        from ..integration.backbone import BackboneConfig
+        from ..integration.capabilities import CapabilitiesConfig
+        from ..integration.intake import IntakeConfig
+
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for key, model in (
+            ("backbone", BackboneConfig),
+            ("intake", IntakeConfig),
+            ("capabilities", CapabilitiesConfig),
+        ):
+            if out.get(key) is not None and not isinstance(out[key], model):
+                out[key] = model.model_validate(out[key])
+        return out
+
+
+class CredentialFile(_Strict):
+    file: str = Field(min_length=1)
+
+
 class RegistryConfig(_Strict):
     """Where active agent definitions come from (ADR-40).
 
@@ -173,15 +210,17 @@ class RuntimeConfig(_Strict):
     agents_dir: str | None = "agents"
     skills_dir: str | None = None
     execution: ExecutionConfig = ExecutionConfig()
-    # Credential id -> name of an environment variable of the runtime process.
-    # Values are never written in config files. Replaced by Vault in Crows Nest.
-    credentials: dict[str, str] = Field(default_factory=dict)
+    # Credential id -> where the runtime process finds it: the name of one of its
+    # environment variables, or {file: path} for a file rendered by Vault Agent.
+    # Values are never written in config files.
+    credentials: dict[str, str | CredentialFile] = Field(default_factory=dict)
     models: list[ModelEntry] = Field(default_factory=list)
     # Where the CLI stores results and event logs, relative to this file.
     results_dir: str = "../var/results"
     service: ServiceConfig = ServiceConfig()
     registry: RegistryConfig = RegistryConfig()
     validation: ValidationConfig = ValidationConfig()
+    integration: IntegrationConfig = IntegrationConfig()
 
     @field_validator("models")
     @classmethod
@@ -194,10 +233,12 @@ class RuntimeConfig(_Strict):
 
     @field_validator("credentials")
     @classmethod
-    def _env_names_only(cls, v: dict[str, str]) -> dict[str, str]:
+    def _env_names_only(cls, v: dict[str, Any]) -> dict[str, Any]:
         import re
 
         for cred_id, var in v.items():
+            if isinstance(var, CredentialFile):
+                continue
             if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", var):
                 raise ValueError(
                     f"credentials.{cred_id} must name an environment variable "
@@ -391,13 +432,16 @@ class LoadedConfig(BaseModel):
             if d.model not in served
         ]
 
-    def build_runtime(self, events, broker=None):
-        """The agent runtime with everything configured here."""
+    def build_runtime(self, events, broker=None, *, store=None):
+        """The agent runtime with everything configured here.
+
+        ``store`` (optional) lets service calls join each task's trace.
+        """
         from ..core.loop import AgentRuntime
 
         broker = broker or self.build_credential_broker()
         models = self.build_model_router(broker)
-        tools = []
+        tools: list[Any] = self.build_integration_tools(broker, store=store)
         if self.runtime.registry.source == "store":
             from ..registry.proposals import DefinitionProposalTool
 
@@ -413,6 +457,25 @@ class LoadedConfig(BaseModel):
             global_policy=self.global_policy,
             validator=self.build_validator(models, events),
         )
+
+    def build_integration_tools(self, broker=None, *, store=None) -> list[Any]:
+        integ = self.runtime.integration
+        tools: list[Any] = []
+        if integ.human_requests:
+            from ..adapters.human import HumanRequestTool
+
+            tools.append(HumanRequestTool())
+        if integ.capabilities is not None and integ.capabilities.tools:
+            from ..integration.capabilities import ServiceCapabilityTools, correlation_lookup
+
+            tools.append(
+                ServiceCapabilityTools(
+                    integ.capabilities,
+                    broker or self.build_credential_broker(),
+                    trace_for=correlation_lookup(store) if store is not None else None,
+                )
+            )
+        return tools
 
     def build_validator(self, models, events):
         """The independent reviewer, or ``None`` if none is configured."""
@@ -467,9 +530,22 @@ class LoadedConfig(BaseModel):
         )
 
     def build_credential_broker(self):
-        from ..adapters.credentials import EnvCredentialBroker
+        from ..adapters.credentials import (
+            ChainedCredentialBroker,
+            EnvCredentialBroker,
+            FileCredentialBroker,
+        )
 
-        return EnvCredentialBroker(self.runtime.credentials)
+        env = {k: v for k, v in self.runtime.credentials.items() if isinstance(v, str)}
+        files = {
+            k: str(self.resolve(v.file))
+            for k, v in self.runtime.credentials.items()
+            if isinstance(v, CredentialFile)
+        }
+        env_broker, file_broker = EnvCredentialBroker(env), FileCredentialBroker(files)
+        return ChainedCredentialBroker(
+            {**{k: env_broker for k in env}, **{k: file_broker for k in files}}
+        )
 
     def build_skills(self):
         """Return the skill catalogue from ``skills_dir`` (empty list if unset)."""

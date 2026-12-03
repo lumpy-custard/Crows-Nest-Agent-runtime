@@ -166,6 +166,9 @@ class ExecutionService:
     def deny(self, task_id: UUID, sequence: int, *, by: str, note: str) -> StoredAction:
         return self.store.decide_approval(task_id, sequence, False, decided_by=by, note=note)
 
+    def answer(self, task_id: UUID, sequence: int, answer: str, *, by: str) -> StoredAction:
+        return self.store.answer_input(task_id, sequence, answer, answered_by=by)
+
     def resolve(
         self,
         task_id: UUID,

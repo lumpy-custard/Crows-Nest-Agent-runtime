@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "test_command": [
+    "python3",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "events": [
+    {
+      "direction": "produces",
+      "type": "agent-runtime.task.started",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-started-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.task.completed",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-completed-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.task.failed",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-failed-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.task.cancelled",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-cancelled-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.task.paused",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-paused-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.task.rejected",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-rejected-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.approval.requested",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-approval-requested-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.human-input.requested",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-human-input-requested-v1.json"
+    },
+    {
+      "direction": "produces",
+      "type": "agent-runtime.request.rejected",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-request-rejected-v1.json"
+    },
+    {
+      "direction": "consumes",
+      "type": "agent-runtime.task.requested",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-requested-v1.json"
+    },
+    {
+      "direction": "consumes",
+      "type": "agent-runtime.task.control-requested",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-task-control-requested-v1.json"
+    },
+    {
+      "direction": "consumes",
+      "type": "agent-runtime.human-input.provided",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-human-input-provided-v1.json"
+    },
+    {
+      "direction": "consumes",
+      "type": "agent-runtime.approval.decided",
+      "version": 1,
+      "fixture": "tests/contract_fixtures/events/agent-runtime-approval-decided-v1.json"
+    }
+  ],
+  "apis": []
+}

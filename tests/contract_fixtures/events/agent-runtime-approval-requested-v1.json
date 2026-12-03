@@ -1,0 +1,39 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000007",
+  "event_type": "agent-runtime.approval.requested",
+  "event_version": 1,
+  "occurred_at": "2026-12-03T09:00:00+00:00",
+  "recorded_at": "2026-12-03T09:00:00+00:00",
+  "trace_id": "00000000-0000-4000-8000-0000000000cc",
+  "correlation_id": "00000000-0000-4000-8000-0000000000cc",
+  "causation_id": null,
+  "source": {
+    "service": "agent-runtime",
+    "instance": null,
+    "trust_zone": "restricted"
+  },
+  "subject": {
+    "type": "agent-runtime.task",
+    "id": "00000000-0000-4000-8000-0000000000aa"
+  },
+  "security": {
+    "classification": "internal",
+    "contains_pii": false,
+    "internet_egress": false
+  },
+  "payload": {
+    "task_id": "00000000-0000-4000-8000-0000000000aa",
+    "actor_id": "agent:researcher@v1",
+    "tool": "write_note",
+    "sequence": 1,
+    "side_effect": "MODIFY",
+    "arguments": {
+      "text": "flag INV-7"
+    },
+    "reason": "MODIFY needs approval"
+  },
+  "metadata": {
+    "runtime_event_type": "approval.requested",
+    "runtime_sequence": 6
+  }
+}
