@@ -14,10 +14,15 @@ task:
       (invoiced 0).
     - difference = received - invoiced, rounded to cents.
     - A discrepancy is any invoice_id where the difference is not zero, or
-      where more than one payment was received. Types: underpaid, overpaid,
-      unpaid (no payment), duplicate_payment (more than one payment),
-      unknown_invoice (payment without an invoice). Do not list invoices that
-      reconcile exactly.
+      where more than one payment was received. Do not list invoices that
+      reconcile exactly. Each discrepancy has exactly one type, the first
+      that applies, in this order:
+      1. unknown_invoice: payments exist but there is no invoice;
+      2. unpaid: an invoice with no payment at all;
+      3. duplicate_payment: more than one payment was received;
+      4. underpaid: difference below zero;
+      5. overpaid: difference above zero.
+      List each invoice_id once.
 
     Do every calculation with code in your terminal. Have that code write the
     summary as JSON to /out/reconciliation_summary.json (json.dump of the values
