@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ..adapters.openai_compat import OpenAICompatibleConfig
 from ..core.contracts import SideEffect, SideEffectLevel, TaskContract
@@ -58,6 +58,29 @@ class ExecutionConfig(_Strict):
     limits: ResourceLimits = ResourceLimits()
 
 
+class StoreConfig(_Strict):
+    """Durable task store (ADR-38). PostgreSQL will be a second backend."""
+
+    backend: Literal["sqlite"] = "sqlite"
+    path: str = "../var/state/runtime.db"
+
+
+class ServiceConfig(_Strict):
+    """Execution service: queue, leases and capacity (ADR-10, ADR-38)."""
+
+    store: StoreConfig = StoreConfig()
+    lease_seconds: float = Field(default=300, ge=3, le=86_400)
+    max_attempts: int = Field(default=3, ge=1, le=100)
+    max_concurrent: int = Field(default=2, ge=1, le=1_000)
+    reserved_for_directors: int = Field(default=1, ge=0)
+
+    @model_validator(mode="after")
+    def _leaves_standard_slot(self) -> ServiceConfig:
+        if self.reserved_for_directors >= self.max_concurrent:
+            raise ValueError("reserved_for_directors must be less than max_concurrent")
+        return self
+
+
 class ModelEntry(OpenAICompatibleConfig):
     """One approved model endpoint. Agents select it by ``ref`` (provider + name + version)."""
 
@@ -80,6 +103,7 @@ class RuntimeConfig(_Strict):
     models: list[ModelEntry] = Field(default_factory=list)
     # Where the CLI stores results and event logs, relative to this file.
     results_dir: str = "../var/results"
+    service: ServiceConfig = ServiceConfig()
 
     @field_validator("models")
     @classmethod
@@ -261,6 +285,39 @@ class LoadedConfig(BaseModel):
             if entry.activation is not None and entry.agent.model not in served:
                 out.append(f"{entry.agent.name}@v{entry.agent.version} -> {entry.agent.model}")
         return out
+
+    def build_runtime(self, events, broker=None):
+        """The agent runtime with everything configured here."""
+        from ..core.loop import AgentRuntime
+
+        broker = broker or self.build_credential_broker()
+        return AgentRuntime(
+            registry=self.registry,
+            models=self.build_model_router(broker),
+            skills=self.build_skills(),
+            environment=self.build_environment(),
+            events=events,
+            global_policy=self.global_policy,
+        )
+
+    def build_store(self):
+        """Open (and migrate) the configured durable task store."""
+        from ..state import SQLiteTaskStore
+
+        store = SQLiteTaskStore(self.resolve(self.runtime.service.store.path))
+        store.migrate()
+        return store
+
+    def service_settings(self):
+        from ..service import ServiceSettings
+        from ..state import Capacity
+
+        svc = self.runtime.service
+        return ServiceSettings(
+            lease_seconds=svc.lease_seconds,
+            max_attempts=svc.max_attempts,
+            capacity=Capacity(svc.max_concurrent, svc.reserved_for_directors),
+        )
 
     def build_credential_broker(self):
         from ..adapters.credentials import EnvCredentialBroker

@@ -23,6 +23,7 @@ HARDENING_FLAGS: tuple[str, ...] = (
 )
 
 MANAGED_LABEL = "io.crowsnest.runtime.managed"
+TASK_LABEL = "io.crowsnest.runtime.task_id"
 
 
 def build_run_args(spec: WorkerSpec, docker: str = "docker") -> list[str]:
@@ -113,6 +114,25 @@ class DockerBackend(ExecutionBackend):
             timed_out=proc.returncode in (124, 137),
             truncated=truncated,
         )
+
+    def reap(self, task_id: str) -> list[str]:
+        """Remove workers left by earlier attempts of ``task_id`` (e.g. after a crash)."""
+        proc = self._call(
+            [
+                self._docker,
+                "ps",
+                "--all",
+                "--quiet",
+                f"--filter=label={MANAGED_LABEL}=true",
+                f"--filter=label={TASK_LABEL}={task_id}",
+            ]
+        )
+        if proc.returncode != 0:
+            raise BackendError(f"docker ps failed: {proc.stderr.strip()[:500]}")
+        ids = proc.stdout.split()
+        for worker_id in ids:
+            self.destroy(WorkerHandle(worker_id=worker_id, name=worker_id))
+        return ids
 
     def destroy(self, handle: WorkerHandle) -> None:
         proc = self._call([self._docker, "rm", "--force", "--volumes", handle.worker_id])

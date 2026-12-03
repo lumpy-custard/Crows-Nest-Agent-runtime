@@ -368,3 +368,18 @@ def test_terminal_python_runs_via_stdin(tmp_path):
     assert tool.invoke(TERMINAL_TOOL, {"command": "ls"}, "k2").ok
     assert b.commands[-1] == ["sh", "-c", "ls"] and b.stdins[-1] is None
     assert not tool.invoke(PYTHON_TOOL, {"code": "  "}, "k3").ok
+
+
+def test_new_attempt_reaps_workers_left_by_a_crashed_attempt(env_parts):
+    from crowsnest_runtime.core.ports import EnvironmentRequest
+
+    backend, _, provider = env_parts
+    crashed = provider.provision(EnvironmentRequest(task_id="t1", attempt_id="a1"))
+    other = provider.provision(EnvironmentRequest(task_id="t2", attempt_id="a2"))
+    # The first attempt "dies" without closing; the next attempt of t1 cleans up.
+    fresh = provider.provision(EnvironmentRequest(task_id="t1", attempt_id="a3"))
+    assert crashed is not None
+    assert backend.live == {"fake-2", "fake-3"} and backend.destroyed == ["fake-1"]
+    fresh.close()
+    other.close()
+    assert backend.live == set()

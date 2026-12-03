@@ -1,0 +1,526 @@
+"""SQLite implementation of :class:`TaskStore` (ADR-38).
+
+Single-host and file-based. All SQL is kept portable (no SQLite-only types or
+functions in queries) so a PostgreSQL store can mirror it and pass the same
+conformance suite. Writes that claim or change ownership run in
+``BEGIN IMMEDIATE`` transactions, so two workers cannot claim the same task.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from importlib import resources
+from pathlib import Path
+from typing import Any, Literal
+from uuid import UUID
+
+from ..core.contracts import (
+    ActionOutcome,
+    ActionRecord,
+    Checkpoint,
+    Event,
+    Priority,
+    Result,
+    SideEffectLevel,
+    TaskContract,
+    TaskStatus,
+)
+from ..core.journal import Control, LeaseLost, StoredAction
+from ..core.ports import Clock, SystemClock
+from .store import (
+    BudgetExtension,
+    Capacity,
+    CapacityClass,
+    DuplicateTask,
+    InvalidTransition,
+    Lease,
+    TaskNotFound,
+    TaskRecord,
+)
+
+_MIGRATIONS = "crowsnest_runtime.state.migrations.sqlite"
+
+
+def _ts(value: datetime) -> str:
+    # Fixed-width UTC so lexical order equals time order.
+    if value.tzinfo is None:
+        raise ValueError("timestamps must be timezone-aware")
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    return datetime.strptime(value[:-1], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=UTC)
+
+
+class SQLiteTaskStore:
+    def __init__(self, path: str | Path, *, clock: Clock | None = None) -> None:
+        self._path = str(path)
+        if self._path != ":memory:":
+            Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        self._clock = clock or SystemClock()
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(
+            self._path, isolation_level=None, check_same_thread=False, timeout=30
+        )
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA foreign_keys = ON")
+        if self._path != ":memory:":
+            self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = FULL")
+
+    # ------------------------------------------------------------ lifecycle
+
+    def migrate(self) -> None:
+        with self._tx() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+            )
+            done = {r[0] for r in db.execute("SELECT version FROM schema_migrations")}
+            files = sorted(
+                f for f in resources.files(_MIGRATIONS).iterdir() if f.name.endswith(".sql")
+            )
+            for f in files:
+                version = f.name.removesuffix(".sql")
+                if version in done:
+                    continue
+                for statement in f.read_text(encoding="utf-8").split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                db.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (version, self._now()),
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    # ---------------------------------------------------------------- queue
+
+    def enqueue(self, contract: TaskContract, capacity_class: CapacityClass) -> TaskRecord:
+        now = self._now()
+        with self._tx() as db:
+            if db.execute(
+                "SELECT 1 FROM tasks WHERE task_id = ?", (str(contract.task_id),)
+            ).fetchone():
+                raise DuplicateTask(f"task {contract.task_id} already exists")
+            seq = db.execute("SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM tasks").fetchone()[0]
+            db.execute(
+                "INSERT INTO tasks (task_id, correlation_id, director_id, status, priority, "
+                "capacity_class, queue_seq, contract_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(contract.task_id),
+                    str(contract.correlation_id),
+                    contract.director_id,
+                    TaskStatus.QUEUED.value,
+                    int(contract.priority),
+                    capacity_class,
+                    seq,
+                    contract.model_dump_json(),
+                    now,
+                    now,
+                ),
+            )
+        return self.get(contract.task_id)
+
+    def get(self, task_id: UUID) -> TaskRecord:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (str(task_id),)
+            ).fetchone()
+        if row is None:
+            raise TaskNotFound(f"no task {task_id}")
+        return _record(row)
+
+    def list_tasks(self, status: TaskStatus | None = None) -> list[TaskRecord]:
+        sql = "SELECT * FROM tasks"
+        args: tuple[Any, ...] = ()
+        if status is not None:
+            sql += " WHERE status = ?"
+            args = (status.value,)
+        sql += " ORDER BY created_at, queue_seq"
+        with self._lock:
+            return [_record(r) for r in self._db.execute(sql, args)]
+
+    def claim(self, worker_id: str, lease_seconds: float, capacity: Capacity) -> Lease | None:
+        now = self._clock.now()
+        with self._tx() as db:
+            running = {
+                r["capacity_class"]: r["n"]
+                for r in db.execute(
+                    "SELECT capacity_class, COUNT(*) AS n FROM tasks WHERE status = ? "
+                    "GROUP BY capacity_class",
+                    (TaskStatus.RUNNING.value,),
+                )
+            }
+            total = sum(running.values())
+            if total >= capacity.max_concurrent:
+                return None
+            classes = ["director"]
+            if (
+                running.get("standard", 0)
+                < capacity.max_concurrent - capacity.reserved_for_directors
+            ):
+                classes.append("standard")
+            marks = ",".join("?" for _ in classes)
+            row = db.execute(
+                f"SELECT task_id FROM tasks WHERE status = ? AND capacity_class IN ({marks}) "
+                "ORDER BY priority DESC, queue_seq ASC LIMIT 1",
+                (TaskStatus.QUEUED.value, *classes),
+            ).fetchone()
+            if row is None:
+                return None
+            expires = now + timedelta(seconds=lease_seconds)
+            db.execute(
+                "UPDATE tasks SET status = ?, status_reason = NULL, lease_owner = ?, "
+                "lease_token = lease_token + 1, lease_expires_at = ?, attempts = attempts + 1, "
+                "updated_at = ?, version = version + 1 WHERE task_id = ?",
+                (TaskStatus.RUNNING.value, worker_id, _ts(expires), _ts(now), row["task_id"]),
+            )
+            task = _record(
+                db.execute("SELECT * FROM tasks WHERE task_id = ?", (row["task_id"],)).fetchone()
+            )
+            token = db.execute(
+                "SELECT lease_token FROM tasks WHERE task_id = ?", (row["task_id"],)
+            ).fetchone()[0]
+        return Lease(task.task_id, worker_id, token, expires, task)
+
+    def renew(self, lease: Lease, lease_seconds: float) -> Lease:
+        now = self._clock.now()
+        expires = now + timedelta(seconds=lease_seconds)
+        with self._tx() as db:
+            self._fence(db, lease)
+            db.execute(
+                "UPDATE tasks SET lease_expires_at = ?, updated_at = ? WHERE task_id = ?",
+                (_ts(expires), _ts(now), str(lease.task_id)),
+            )
+        return Lease(lease.task_id, lease.worker_id, lease.token, expires, lease.task)
+
+    def requeue_expired(self, max_attempts: int) -> list[UUID]:
+        now = self._now()
+        moved: list[UUID] = []
+        with self._tx() as db:
+            rows = db.execute(
+                "SELECT task_id, attempts FROM tasks WHERE status = ? AND lease_expires_at < ?",
+                (TaskStatus.RUNNING.value, now),
+            ).fetchall()
+            for r in rows:
+                if r["attempts"] >= max_attempts:
+                    status, reason = TaskStatus.PAUSED, "lease_expired_repeatedly"
+                else:
+                    status, reason = TaskStatus.QUEUED, "lease_expired"
+                db.execute(
+                    "UPDATE tasks SET status = ?, status_reason = ?, lease_owner = NULL, "
+                    "lease_expires_at = NULL, updated_at = ?, version = version + 1 "
+                    "WHERE task_id = ?",
+                    (status.value, reason, now, r["task_id"]),
+                )
+                moved.append(UUID(r["task_id"]))
+        return moved
+
+    def finish(self, lease: Lease, result: Result) -> TaskRecord:
+        if result.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
+            raise InvalidTransition(f"cannot finish with status {result.status.value}")
+        reason = result.failure_report.reason if result.failure_report else None
+        with self._tx() as db:
+            self._fence(db, lease)
+            db.execute(
+                "UPDATE tasks SET status = ?, status_reason = ?, result_json = ?, "
+                "lease_owner = NULL, lease_expires_at = NULL, control = ?, updated_at = ?, "
+                "version = version + 1 WHERE task_id = ?",
+                (
+                    result.status.value,
+                    reason,
+                    result.model_dump_json(),
+                    Control.NONE.value,
+                    self._now(),
+                    str(lease.task_id),
+                ),
+            )
+        return self.get(lease.task_id)
+
+    # ----------------------------------------------------- director controls
+
+    def set_priority(self, task_id: UUID, priority: Priority) -> TaskRecord:
+        with self._tx() as db:
+            self._require(db, task_id)
+            db.execute(
+                "UPDATE tasks SET priority = ?, updated_at = ?, version = version + 1 "
+                "WHERE task_id = ?",
+                (int(priority), self._now(), str(task_id)),
+            )
+        return self.get(task_id)
+
+    def request_control(self, task_id: UUID, control: Control) -> TaskRecord:
+        with self._tx() as db:
+            row = self._require(db, task_id)
+            status = TaskStatus(row["status"])
+            if status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                raise InvalidTransition(f"task {task_id} is already {status.value}")
+            cancelling = control in (Control.CANCEL, Control.CANCEL_IMMEDIATE)
+            if status is not TaskStatus.RUNNING and cancelling:
+                # Nothing is executing: cancel directly. Completed effects stay in the ledger.
+                db.execute(
+                    "UPDATE tasks SET status = ?, status_reason = 'cancelled', control = ?, "
+                    "updated_at = ?, version = version + 1 WHERE task_id = ?",
+                    (TaskStatus.CANCELLED.value, Control.NONE.value, self._now(), str(task_id)),
+                )
+            elif status is TaskStatus.QUEUED and control is Control.PAUSE:
+                db.execute(
+                    "UPDATE tasks SET status = ?, status_reason = 'director_pause', "
+                    "updated_at = ?, version = version + 1 WHERE task_id = ?",
+                    (TaskStatus.PAUSED.value, self._now(), str(task_id)),
+                )
+            elif status is TaskStatus.RUNNING:
+                db.execute(
+                    "UPDATE tasks SET control = ?, updated_at = ?, version = version + 1 "
+                    "WHERE task_id = ?",
+                    (control.value, self._now(), str(task_id)),
+                )
+            elif control is not Control.NONE:
+                raise InvalidTransition(f"cannot {control.value} a {status.value} task")
+        return self.get(task_id)
+
+    def control(self, task_id: UUID) -> Control:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT control FROM tasks WHERE task_id = ?", (str(task_id),)
+            ).fetchone()
+        if row is None:
+            raise TaskNotFound(f"no task {task_id}")
+        return Control(row["control"])
+
+    def resume(self, task_id: UUID, extension: BudgetExtension) -> TaskRecord:
+        with self._tx() as db:
+            row = self._require(db, task_id)
+            if row["status"] != TaskStatus.PAUSED.value:
+                raise InvalidTransition(f"only paused tasks can be resumed ({row['status']})")
+            unresolved = db.execute(
+                "SELECT sequence FROM actions WHERE task_id = ? AND outcome = ?",
+                (str(task_id), ActionOutcome.UNKNOWN.value),
+            ).fetchall()
+            if unresolved:
+                seqs = ", ".join(str(r[0]) for r in unresolved)
+                raise InvalidTransition(f"resolve uncertain action(s) {seqs} before resuming")
+            db.execute(
+                "UPDATE tasks SET status = ?, status_reason = 'resumed', control = ?, "
+                "extra_steps = extra_steps + ?, extra_tool_calls = extra_tool_calls + ?, "
+                "extra_tokens = extra_tokens + ?, attempts = 0, updated_at = ?, "
+                "version = version + 1 WHERE task_id = ?",
+                (
+                    TaskStatus.QUEUED.value,
+                    Control.NONE.value,
+                    extension.steps,
+                    extension.tool_calls,
+                    extension.tokens,
+                    self._now(),
+                    str(task_id),
+                ),
+            )
+        return self.get(task_id)
+
+    def resolve_action(
+        self,
+        task_id: UUID,
+        sequence: int,
+        outcome: Literal["succeeded", "failed"],
+        *,
+        resolved_by: str,
+        note: str,
+    ) -> StoredAction:
+        if outcome not in ("succeeded", "failed"):
+            raise InvalidTransition("an action can only be resolved as succeeded or failed")
+        if not resolved_by.strip() or not note.strip():
+            raise InvalidTransition("resolution needs who resolved it and a note")
+        with self._tx() as db:
+            task = self._require(db, task_id)
+            if task["status"] != TaskStatus.PAUSED.value:
+                raise InvalidTransition("actions can only be resolved while the task is paused")
+            row = db.execute(
+                "SELECT * FROM actions WHERE task_id = ? AND sequence = ?",
+                (str(task_id), sequence),
+            ).fetchone()
+            if row is None:
+                raise TaskNotFound(f"task {task_id} has no action {sequence}")
+            if row["outcome"] != ActionOutcome.UNKNOWN.value:
+                raise InvalidTransition(f"action {sequence} is {row['outcome']}, not unknown")
+            db.execute(
+                "UPDATE actions SET outcome = ?, detail = ?, resolved_by = ? "
+                "WHERE task_id = ? AND sequence = ?",
+                (outcome, f"resolved: {note}", resolved_by, str(task_id), sequence),
+            )
+            updated = db.execute(
+                "SELECT * FROM actions WHERE task_id = ? AND sequence = ?",
+                (str(task_id), sequence),
+            ).fetchone()
+        return _action(updated)
+
+    # ---------------------------------------------------------------- journal
+
+    def record_action(self, lease: Lease, action: StoredAction) -> None:
+        r = action.record
+        with self._tx() as db:
+            self._fence(db, lease)
+            db.execute(
+                "INSERT INTO actions (task_id, sequence, action_id, tool, side_effect, "
+                "idempotency_key, outcome, detail, arguments_json, output_json, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (task_id, sequence) DO UPDATE SET outcome = excluded.outcome, "
+                "detail = excluded.detail, output_json = excluded.output_json, "
+                "recorded_at = excluded.recorded_at",
+                (
+                    str(lease.task_id),
+                    r.sequence,
+                    str(r.action_id),
+                    r.tool,
+                    int(r.side_effect),
+                    r.idempotency_key,
+                    r.outcome.value,
+                    r.detail,
+                    json.dumps(action.arguments, default=str),
+                    None if action.output is None else json.dumps(action.output, default=str),
+                    self._now(),
+                ),
+            )
+
+    def actions(self, task_id: UUID) -> list[StoredAction]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM actions WHERE task_id = ? ORDER BY sequence", (str(task_id),)
+            ).fetchall()
+        return [_action(r) for r in rows]
+
+    def save_checkpoint(self, lease: Lease, checkpoint: Checkpoint) -> None:
+        with self._tx() as db:
+            self._fence(db, lease)
+            db.execute(
+                "INSERT INTO checkpoints (task_id, sequence, checkpoint_json, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (task_id, sequence) DO UPDATE SET "
+                "checkpoint_json = excluded.checkpoint_json, created_at = excluded.created_at",
+                (
+                    str(lease.task_id),
+                    checkpoint.sequence,
+                    checkpoint.model_dump_json(),
+                    self._now(),
+                ),
+            )
+
+    def latest_checkpoint(self, task_id: UUID) -> Checkpoint | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT checkpoint_json FROM checkpoints WHERE task_id = ? "
+                "ORDER BY sequence DESC LIMIT 1",
+                (str(task_id),),
+            ).fetchone()
+        return None if row is None else Checkpoint.model_validate_json(row[0])
+
+    # ----------------------------------------------------------------- events
+
+    def append_event(self, event: Event) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO events (event_id, task_id, event_type, event_json) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    str(event.event_id),
+                    str(event.task_id),
+                    event.event_type,
+                    event.model_dump_json(),
+                ),
+            )
+
+    def events(self, task_id: UUID) -> list[Event]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT event_json FROM events WHERE task_id = ? ORDER BY position",
+                (str(task_id),),
+            ).fetchall()
+        return [Event.model_validate_json(r[0]) for r in rows]
+
+    # ---------------------------------------------------------------- helpers
+
+    def _now(self) -> str:
+        return _ts(self._clock.now())
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            else:
+                self._db.execute("COMMIT")
+
+    @staticmethod
+    def _require(db: sqlite3.Connection, task_id: UUID) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM tasks WHERE task_id = ?", (str(task_id),)).fetchone()
+        if row is None:
+            raise TaskNotFound(f"no task {task_id}")
+        return row
+
+    def _fence(self, db: sqlite3.Connection, lease: Lease) -> None:
+        row = db.execute(
+            "SELECT status, lease_owner, lease_token, lease_expires_at FROM tasks "
+            "WHERE task_id = ?",
+            (str(lease.task_id),),
+        ).fetchone()
+        if (
+            row is None
+            or row["status"] != TaskStatus.RUNNING.value
+            or row["lease_owner"] != lease.worker_id
+            or row["lease_token"] != lease.token
+        ):
+            raise LeaseLost(f"worker {lease.worker_id} no longer holds task {lease.task_id}")
+
+
+def _record(row: sqlite3.Row) -> TaskRecord:
+    return TaskRecord(
+        task_id=UUID(row["task_id"]),
+        director_id=row["director_id"],
+        status=TaskStatus(row["status"]),
+        status_reason=row["status_reason"],
+        priority=Priority(row["priority"]),
+        capacity_class=row["capacity_class"],
+        attempts=row["attempts"],
+        contract=TaskContract.model_validate_json(row["contract_json"]),
+        result=None
+        if row["result_json"] is None
+        else Result.model_validate_json(row["result_json"]),
+        control=Control(row["control"]),
+        extension=BudgetExtension(
+            steps=row["extra_steps"],
+            tool_calls=row["extra_tool_calls"],
+            tokens=row["extra_tokens"],
+        ),
+        lease_owner=row["lease_owner"],
+        lease_expires_at=_parse_ts(row["lease_expires_at"]),
+        created_at=_parse_ts(row["created_at"]),  # type: ignore[arg-type]
+        updated_at=_parse_ts(row["updated_at"]),  # type: ignore[arg-type]
+        version=row["version"],
+    )
+
+
+def _action(row: sqlite3.Row) -> StoredAction:
+    record = ActionRecord(
+        action_id=UUID(row["action_id"]),
+        sequence=row["sequence"],
+        tool=row["tool"],
+        side_effect=SideEffectLevel(row["side_effect"]),
+        idempotency_key=row["idempotency_key"],
+        outcome=ActionOutcome(row["outcome"]),
+        detail=row["detail"],
+    )
+    output = None if row["output_json"] is None else json.loads(row["output_json"])
+    return StoredAction(record, json.loads(row["arguments_json"]), output)

@@ -2,7 +2,7 @@
 
 A reusable, locally deployable agent execution engine for Crows Nest directors (Penny, Ava), specialists and validators. The core runs on its own; Crows Nest services are reached through replaceable adapters.
 
-**Status:** Phases 1–2 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: no durable checkpoints, scheduler, independent validator, approval workflow or Crows Nest adapters yet.
+**Status:** Phases 1–3 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: no independent validator, approval workflow or Crows Nest adapters yet; the durable store is single-host SQLite until PostgreSQL is added.
 
 Start with the [design package](docs/README.md).
 
@@ -15,6 +15,8 @@ Start with the [design package](docs/README.md).
 | `src/crowsnest_runtime/validation` | Deterministic result checks. |
 | `src/crowsnest_runtime/adapters` | Adapters: OpenAI-compatible model adapter, model router, scripted model, local tools, credentials, skills, event sinks. |
 | `src/crowsnest_runtime/cli.py` | Standalone command-line interface. |
+| `src/crowsnest_runtime/service.py` | Execution service: queue, leases, recovery, director controls. |
+| `src/crowsnest_runtime/state` | Durable task store interface, SQLite implementation and migrations. |
 | `src/crowsnest_runtime/execution` | Isolated Docker workers, workspaces and the task terminal. |
 | `src/crowsnest_runtime/config` | YAML configuration loader. |
 | `config/` | Deployment settings (`runtime.yaml`), agent definitions (`agents/`) and skills (`skills/`). |
@@ -47,6 +49,20 @@ CROWSNEST_LIVE_LLM=1 python3 -m pytest -q tests/test_live_inference.py
 # another endpoint: CROWSNEST_LLM_BASE_URL=http://host:port/v1
 ```
 
+### Execution service
+Queue tasks durably and run them with one or more workers (ADR-38). State lives in the SQLite file set by `service.store.path`.
+```bash
+crowsnest-runtime submit examples/tasks/research-summary.yaml -c config/runtime.yaml   # prints the task id
+crowsnest-runtime work -c config/runtime.yaml            # run until the queue is empty (--once for one task)
+crowsnest-runtime tasks -c config/runtime.yaml --status paused
+crowsnest-runtime pause|cancel <task-id> [--immediate]
+crowsnest-runtime resume <task-id> --extra-steps 10      # optionally grant more budget
+crowsnest-runtime resolve <task-id> <seq> succeeded --by ops --note "confirmed in the bank portal"
+crowsnest-runtime priority <task-id> urgent
+crowsnest-runtime show <task-id> --events
+```
+If a worker dies, its lease lapses and the next `work` resumes the task from its last checkpoint without repeating recorded actions.
+
 ## Configuration
 All configuration is YAML and validated strictly: an unknown or misspelt key is an error.
 
@@ -55,6 +71,7 @@ All configuration is YAML and validated strictly: an unknown or misspelt key is 
 - `config/skills/<name>.yaml` holds one skill: versioned instructions an agent can load on demand. Skills never grant permissions.
 - `execution:` in `runtime.yaml` turns on Docker workers (`backend: docker`) and sets the image, workspace root and resource limits. Worker hardening cannot be configured off.
 - `credentials:` in `runtime.yaml` maps a credential id to the *name* of an environment variable. Secret values never go in config files.
+- `service:` in `runtime.yaml` sets the task store (`store.backend`, `store.path`), `lease_seconds`, `max_attempts`, `max_concurrent` and `reserved_for_directors`.
 - `models:` in `runtime.yaml` lists approved OpenAI-compatible endpoints: `ref` (what agents pin), `base_url`, upstream `model`, `expected_upstream_model`, timeouts, `max_output_tokens`, sampling and `extra_body` provider parameters, an optional `api_key_credential` (a credential id, never a value), `on_missing_usage` and `max_format_retries`.
 - Task files (see `examples/tasks/`) hold a task contract as a director would submit it.
 
@@ -88,3 +105,6 @@ result = runtime.run(load_task("examples/tasks/research-summary.yaml"))
 - Instructions injected through tool output, task text or skills cannot widen what the gate allows.
 - Model replies are validated strictly; malformed, truncated or wrong-model replies fail the task closed and never reach a tool. Endpoints come only from configuration and redirects are not followed.
 - Repeating the same failing tool call warns the agent, then pauses the task (`no_progress`).
+- A worker killed at any tool boundary is recovered from its checkpoint with no duplicated effects for idempotent or reconcilable tools; other uncertain effects pause the task and block resume until a person records the real outcome.
+- A worker that has lost its lease cannot write to the task.
+- Queue order is priority then age; director-reserved capacity is never used by standard work.

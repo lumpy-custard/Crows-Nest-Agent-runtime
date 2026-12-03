@@ -238,7 +238,8 @@ class Result(_Contract):
 
     @model_validator(mode="after")
     def _failure_needs_report(self) -> Result:
-        if self.status in (TaskStatus.FAILED, TaskStatus.PAUSED) and self.failure_report is None:
+        needs_report = (TaskStatus.FAILED, TaskStatus.PAUSED, TaskStatus.CANCELLED)
+        if self.status in needs_report and self.failure_report is None:
             raise ValueError(f"{self.status.value} result requires a failure_report")
         if self.status is TaskStatus.COMPLETED and self.validation_status is not (
             ValidationStatus.PASSED
@@ -287,7 +288,12 @@ class Event(_Contract):
 
 
 class Checkpoint(_Contract):
-    """Durable execution state at a safe boundary. Persisted from Phase 3."""
+    """Durable execution state at a safe step boundary (FR10, ADR-14).
+
+    Written only between steps, never mid-action. Actions recorded after the
+    checkpoint's ``action_ledger_position`` are reconciled on resume rather
+    than replayed blindly.
+    """
 
     schema_version: int = CHECKPOINT_SCHEMA_VERSION
     task_id: UUID
@@ -296,9 +302,13 @@ class Checkpoint(_Contract):
     plan: tuple[str, ...] = ()
     context_refs: tuple[str, ...] = ()
     summary: str = ""
+    # Conversation so far, as serialised messages. Compaction arrives with FR12.
+    transcript: tuple[dict[str, Any], ...] = ()
+    loaded_skills: tuple[str, ...] = ()
     action_ledger_position: int = Field(default=0, ge=0)
-    remaining_steps: int = Field(ge=0)
-    remaining_tool_calls: int = Field(ge=0)
+    usage: ResourceUsage = ResourceUsage()
+    corrections: int = Field(default=0, ge=0)
+    findings: tuple[str, ...] = ()
     validation_status: ValidationStatus = ValidationStatus.NOT_RUN
     configuration_version: str
 

@@ -100,6 +100,13 @@ Persist action intent before external invocation. Use stable idempotency keys fo
 
 Containers are disposable; reconstruct from pinned image, durable checkpoints and authorised workspace artefacts. Arbitrary in-memory process state is not guaranteed recoverable; checkpoint at safe boundaries. Enforce filesystem/network/resource isolation and deny host socket/credential mounts. Use separate policy gates before consequential side effects; retrospective result review is insufficient for high-risk actions.
 
+## Durable execution (ADR-38)
+- The core loop has no database code. It writes through a `Journal`: action intent before invocation, the outcome after, and a checkpoint at each step boundary. It reads director controls between steps.
+- On resume, actions after the last checkpoint are reconciled, never blindly repeated. Uncertain outcomes wait for a person to record what really happened.
+- The execution service owns task state in a `TaskStore` (SQLite now, PostgreSQL later through the same conformance suite). Workers claim tasks under fenced leases renewed by a heartbeat. A worker that lost its lease cannot write.
+- Scheduling is by priority, then age, with slots reserved for directors. Pause, cancel (graceful or immediate), resume with extra budget and reprioritisation are director controls.
+- A new attempt removes worker containers left by a crashed attempt of the same task.
+
 ## Model adapters (ADR-37)
 Model access goes through the `ModelAdapter` port. The first real adapter speaks the OpenAI-compatible chat-completions API, so the Crows Nest LLM Gateway, a vLLM server or any compatible endpoint can be used without core changes.
 
