@@ -77,7 +77,7 @@ Tell the requesting director or person. Nothing is lost by waiting: the task sta
 4. Preserve the database and logs (a `backup`) before pruning anything.
 
 ## 5. Retention
-Agree the windows, record them in `retention:`, check with `prune` (dry run), then schedule `prune --apply`.
+**Pilot decision (2026-12-03):** retention is deferred until an archive process exists. Do not configure `retention:` or schedule `prune --apply` until then; data is kept and backed up. When the archive is in place, agree the windows, record them in `retention:`, check with `prune` (dry run), then schedule `prune --apply` after the archive run.
 
 Suggested pilot starting point, for review:
 
