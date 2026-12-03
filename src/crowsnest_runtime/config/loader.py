@@ -15,12 +15,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ..core.contracts import SideEffect, SideEffectLevel, TaskContract
+from ..execution.spec import ResourceLimits
 from ..policy.gate import GlobalPolicy
 from ..registry.definitions import AgentDefinition, InMemoryRegistry
 
@@ -43,11 +44,42 @@ class PolicyConfig(_Strict):
         return GlobalPolicy(max_side_effect=self.max_side_effect, denied_tools=self.denied_tools)
 
 
+class ExecutionConfig(_Strict):
+    """Isolated workers (ADR-36). Hardening is fixed in code and not configurable."""
+
+    backend: Literal["none", "docker"] = "none"
+    image: str = "crowsnest-runtime-worker:latest"
+    workspace_root: str = "../var/workspaces"
+    # "uid:gid" for workers; default is the (non-root) user running the runtime.
+    user: str | None = Field(default=None, pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")
+    command_timeout_seconds: int = Field(default=60, ge=1, le=3_600)
+    max_output_chars: int = Field(default=20_000, ge=1_000, le=1_000_000)
+    limits: ResourceLimits = ResourceLimits()
+
+
 class RuntimeConfig(_Strict):
     schema_version: int = CONFIG_SCHEMA_VERSION
     policy: PolicyConfig = PolicyConfig()
     # Relative paths are resolved against the runtime.yaml file's directory.
     agents_dir: str | None = "agents"
+    skills_dir: str | None = None
+    execution: ExecutionConfig = ExecutionConfig()
+    # Credential id -> name of an environment variable of the runtime process.
+    # Values are never written in config files. Replaced by Vault in Crows Nest.
+    credentials: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("credentials")
+    @classmethod
+    def _env_names_only(cls, v: dict[str, str]) -> dict[str, str]:
+        import re
+
+        for cred_id, var in v.items():
+            if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", var):
+                raise ValueError(
+                    f"credentials.{cred_id} must name an environment variable "
+                    "(UPPER_CASE), not contain a secret value"
+                )
+        return v
 
 
 class ActivationRecord(_Strict):
@@ -158,9 +190,48 @@ class LoadedConfig(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     runtime: RuntimeConfig
+    base_dir: Path
     registry: InMemoryRegistry
     agents: list[AgentFile]
     global_policy: GlobalPolicy
+
+    def resolve(self, relative: str) -> Path:
+        return (self.base_dir / relative).resolve()
+
+    def build_environment(self):
+        """Return a configured environment provider, or ``None`` without a backend."""
+        from ..execution.docker import DockerBackend
+        from ..execution.environment import ContainerEnvironmentProvider
+        from ..execution.workspace import WorkspaceManager
+
+        ex = self.runtime.execution
+        if ex.backend == "none":
+            return None
+        return ContainerEnvironmentProvider(
+            DockerBackend(),
+            WorkspaceManager(self.resolve(ex.workspace_root)),
+            image=ex.image,
+            limits=ex.limits,
+            user=ex.user,
+            command_timeout_s=ex.command_timeout_seconds,
+            max_output=ex.max_output_chars,
+        )
+
+    def build_credential_broker(self):
+        from ..adapters.credentials import EnvCredentialBroker
+
+        return EnvCredentialBroker(self.runtime.credentials)
+
+    def build_skills(self):
+        """Return the skill catalogue from ``skills_dir`` (empty list if unset)."""
+        from ..adapters.skills import load_skill_directory
+
+        if not self.runtime.skills_dir:
+            return []
+        try:
+            return [load_skill_directory(self.resolve(self.runtime.skills_dir))]
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise ConfigError(f"skills: {exc}") from None
 
 
 def load_config(runtime_yaml: str | Path) -> LoadedConfig:
@@ -173,6 +244,7 @@ def load_config(runtime_yaml: str | Path) -> LoadedConfig:
         agents = load_agents_into(registry, path.parent / runtime.agents_dir)
     return LoadedConfig(
         runtime=runtime,
+        base_dir=path.parent.resolve(),
         registry=registry,
         agents=agents,
         global_policy=runtime.policy.to_global_policy(),

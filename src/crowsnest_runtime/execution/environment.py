@@ -1,0 +1,119 @@
+"""Provisions an isolated worker and workspaces per task attempt (ADR-16, ADR-17)."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from ..core.ports import EnvironmentRequest, ToolProvider
+from .spec import ExecutionBackend, Mount, ResourceLimits, WorkerHandle, WorkerSpec
+from .terminal import TerminalTool
+from .workspace import TaskWorkspace, WorkspaceManager
+
+
+def host_user() -> str:
+    """Run workers as the invoking non-root user so bind mounts are writable."""
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0 or gid == 0:
+        raise RuntimeError("refusing to run workers as root; configure a worker user explicitly")
+    return f"{uid}:{gid}"
+
+
+class ContainerEnvironment:
+    def __init__(
+        self,
+        backend: ExecutionBackend,
+        workspaces: WorkspaceManager,
+        handle: WorkerHandle,
+        workspace: TaskWorkspace,
+        tools: list[ToolProvider],
+        spec: WorkerSpec,
+    ) -> None:
+        self._backend = backend
+        self._workspaces = workspaces
+        self._handle = handle
+        self._workspace = workspace
+        self._tools = tools
+        self._spec = spec
+        self._closed = False
+        self.retained_outputs: list[str] = []
+
+    @property
+    def tools(self) -> list[ToolProvider]:
+        return self._tools
+
+    @property
+    def workspace(self) -> TaskWorkspace:
+        return self._workspace
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "worker": self._handle.name,
+            "image": self._spec.image,
+            "network": self._spec.network,
+            "mounts": [{"target": m.target, "read_only": m.read_only} for m in self._spec.mounts],
+            "outputs_dir": str(self._workspace.out),
+        }
+
+    def close(self) -> None:
+        """Destroy the worker and scratch space; keep outputs. Safe to call twice."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._backend.destroy(self._handle)
+        finally:
+            self.retained_outputs = self._workspaces.release(self._workspace)
+
+
+class ContainerEnvironmentProvider:
+    def __init__(
+        self,
+        backend: ExecutionBackend,
+        workspaces: WorkspaceManager,
+        *,
+        image: str,
+        limits: ResourceLimits | None = None,
+        user: str | None = None,
+        command_timeout_s: int = 60,
+        max_output: int = 20_000,
+    ) -> None:
+        self._backend = backend
+        self._workspaces = workspaces
+        self._image = image
+        self._limits = limits or ResourceLimits()
+        self._user = user
+        self._timeout = command_timeout_s
+        self._max_output = max_output
+
+    def provision(self, request: EnvironmentRequest) -> ContainerEnvironment:
+        ws = self._workspaces.create(request.task_id, request.attempt_id, request.shared_workspaces)
+        mounts = [
+            Mount(source=ws.work, target="/workspace", read_only=False),
+            Mount(source=ws.out, target="/out", read_only=False),
+        ]
+        mounts += [
+            Mount(source=s.path, target=f"/shared/{s.workspace_id}", read_only=s.mode != "write")
+            for s in ws.shared
+        ]
+        spec = WorkerSpec(
+            name=f"cn-{request.attempt_id[:32]}".lower(),
+            image=self._image,
+            mounts=tuple(mounts),
+            user=self._user or host_user(),
+            limits=self._limits,
+            labels={
+                "io.crowsnest.runtime.task_id": request.task_id,
+                "io.crowsnest.runtime.attempt_id": request.attempt_id,
+            },
+            env={"HOME": "/tmp"},
+        )
+        try:
+            handle = self._backend.start(spec)
+        except Exception:
+            self._workspaces.release(ws)
+            raise
+        terminal = TerminalTool(
+            self._backend, handle, default_timeout_s=self._timeout, max_output=self._max_output
+        )
+        return ContainerEnvironment(self._backend, self._workspaces, handle, ws, [terminal], spec)

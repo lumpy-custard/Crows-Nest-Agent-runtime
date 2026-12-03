@@ -46,6 +46,8 @@ class AgentDefinition(BaseModel):
     # Speciality restriction on tools (ADR-11). ``None`` means unrestricted
     # discovery; it never grants execution, which the task scope controls.
     tool_restriction: frozenset[str] | None = None
+    # Same model for skills (ADR-12). Loading a skill never adds permissions.
+    skill_restriction: frozenset[str] | None = None
     max_side_effect: SideEffect = SideEffectLevel.READ
     planning_required: bool = True
 

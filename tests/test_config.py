@@ -135,3 +135,54 @@ capability_scope: {allowed_tools: [write_note, search], max_side_effect: modify}
     result = rt.run(load_task(task))
     assert [r.outcome.value for r in result.action_ledger] == ["denied", "denied"]
     assert catalogue.invocations == []
+
+
+def test_shipped_execution_skills_and_credentials_config():
+    cfg = load_config(ROOT / "config" / "runtime.yaml")
+    assert cfg.runtime.execution.backend == "none"
+    assert cfg.build_environment() is None
+    [skills] = cfg.build_skills()
+    assert [s.name for s in skills.list_skills()] == ["cite-sources"]
+
+
+def test_docker_backend_from_yaml(tmp_path):
+    from crowsnest_runtime.execution import ContainerEnvironmentProvider
+
+    _write(
+        tmp_path,
+        "runtime.yaml",
+        """
+agents_dir: null
+execution:
+  backend: docker
+  image: worker:1
+  workspace_root: ws
+  limits: {cpus: 0.5, memory_mb: 256}
+""",
+    )
+    cfg = load_config(tmp_path / "runtime.yaml")
+    assert isinstance(cfg.build_environment(), ContainerEnvironmentProvider)
+    assert (tmp_path / "ws" / "tasks").is_dir()
+
+
+@pytest.mark.parametrize(
+    "snippet, match",
+    [
+        ("credentials: {crm: sk-live-abc123}", "environment variable"),
+        ("execution: {backend: podman}", "backend"),
+        ("execution: {user: '0:0'}", "user"),
+        ("execution: {privileged: true}", "privileged"),
+        ("execution: {limits: {memory_mb: 1}}", "memory_mb"),
+    ],
+)
+def test_execution_and_credential_config_validation(tmp_path, snippet, match):
+    _write(tmp_path, "runtime.yaml", "agents_dir: null\n" + snippet + "\n")
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path / "runtime.yaml")
+
+
+def test_credentials_from_yaml_use_environment(tmp_path, monkeypatch):
+    _write(tmp_path, "runtime.yaml", "agents_dir: null\ncredentials: {crm: CN_TEST_CRM}\n")
+    monkeypatch.setenv("CN_TEST_CRM", "value")
+    broker = load_config(tmp_path / "runtime.yaml").build_credential_broker()
+    assert broker.lease("crm", task_id="t", purpose="p").reveal() == "value"

@@ -1,0 +1,9 @@
+# Example skill. Skills describe how to do work; they never grant permissions.
+schema_version: 1
+name: cite-sources
+version: "1"
+description: How to cite sources in research summaries.
+instructions: |
+  For every factual claim, add the source identifier in square brackets,
+  for example [doc-1]. If no source supports a claim, remove the claim or
+  list it under outstanding issues instead.

@@ -37,6 +37,8 @@ from .events import EventEmitter
 from .ports import (
     Clock,
     ContextProvider,
+    EnvironmentProvider,
+    EnvironmentRequest,
     EventSink,
     Message,
     ModelRef,
@@ -44,7 +46,10 @@ from .ports import (
     ModelResponse,
     NullContextProvider,
     Role,
+    SkillProvider,
+    SkillSpec,
     SystemClock,
+    TaskEnvironment,
     ToolOutcomeUnknown,
     ToolProvider,
     ToolSpec,
@@ -73,6 +78,9 @@ class _Run:
     tokens: int = 0
     corrections: int = 0
     findings: tuple[str, ...] = ()
+    skills: dict[str, tuple[SkillSpec, SkillProvider]] = field(default_factory=dict)
+    loaded_skills: set[str] = field(default_factory=set)
+    environment: TaskEnvironment | None = None
 
     def usage(self) -> ResourceUsage:
         return ResourceUsage(
@@ -110,6 +118,8 @@ class AgentRuntime:
         registry: InMemoryRegistry,
         models: ModelRouter,
         tools: Iterable[ToolProvider] = (),
+        skills: Iterable[SkillProvider] = (),
+        environment: EnvironmentProvider | None = None,
         events: EventSink,
         context: ContextProvider | None = None,
         policy: PolicyGate | None = None,
@@ -119,6 +129,8 @@ class AgentRuntime:
         self._registry = registry
         self._models = models
         self._providers = list(tools)
+        self._skill_providers = list(skills)
+        self._environment = environment
         self._sink = events
         self._context = context or NullContextProvider()
         self._policy = policy or PolicyGate()
@@ -136,8 +148,10 @@ class AgentRuntime:
             correlation_id=contract.correlation_id,
             actor_id=f"instance:{attempt_id}",
         )
+        run: _Run | None = None
         try:
             run = self._receive(contract, attempt_id, emit)
+            self._provision(run)
             catalogue = self._discover(run)
             self._assemble_context(run, catalogue)
             if run.definition.planning_required:
@@ -145,6 +159,9 @@ class AgentRuntime:
             return self._act(run, catalogue)
         except _Stop as stop:
             return stop.result
+        finally:
+            if run is not None and run.environment is not None:
+                self._release(run)
 
     # -------------------------------------------------------------- stages
 
@@ -182,6 +199,19 @@ class AgentRuntime:
             raise reject("unsupported_validation", "independent review is not available yet")
 
         scope = EffectiveScope.for_task(definition, contract, self._global_policy)
+        grants = contract.capability_scope.shared_workspaces
+        if (
+            any(g.mode == "write" for g in grants)
+            and scope.max_side_effect < SideEffectLevel.MODIFY
+        ):
+            raise reject(
+                "invalid_scope",
+                "write access to a shared workspace needs an effective ceiling of at least MODIFY",
+            )
+        if grants and self._environment is None:
+            raise reject(
+                "environment_unavailable", "shared workspaces need an execution environment"
+            )
         run = _Run(
             contract=contract,
             definition=definition,
@@ -200,9 +230,39 @@ class AgentRuntime:
         )
         return run
 
+    def _provision(self, run: _Run) -> None:
+        if self._environment is None:
+            return
+        grants = run.contract.capability_scope.shared_workspaces
+        request = EnvironmentRequest(
+            task_id=str(run.contract.task_id),
+            attempt_id=str(run.attempt_id),
+            shared_workspaces=tuple((g.workspace_id, g.mode) for g in grants),
+        )
+        try:
+            run.environment = self._environment.provision(request)
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail(run, "environment_error", f"{type(exc).__name__}: {exc}") from None
+        run.emit.emit("environment.ready", run.environment.describe())
+
+    def _release(self, run: _Run) -> None:
+        env = run.environment
+        assert env is not None
+        try:
+            env.close()
+        except Exception as exc:  # noqa: BLE001
+            # A leaked worker must be visible to operators, but cannot change the result.
+            run.emit.emit("environment.release_failed", {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        run.emit.emit(
+            "environment.released",
+            {"retained_outputs": list(getattr(env, "retained_outputs", []))},
+        )
+
     def _discover(self, run: _Run) -> dict[str, tuple[ToolSpec, ToolProvider]]:
         catalogue: dict[str, tuple[ToolSpec, ToolProvider]] = {}
-        for provider in self._providers:
+        providers = [*self._providers, *(run.environment.tools if run.environment else [])]
+        for provider in providers:
             for spec in provider.list_tools():
                 if not run.scope.may_discover(spec.name):
                     continue
@@ -214,6 +274,24 @@ class AgentRuntime:
                     )
                 catalogue[spec.name] = (spec, provider)
         run.emit.emit("tools.discovered", {"tools": sorted(catalogue)})
+
+        restriction = run.definition.skill_restriction
+        for skill_provider in self._skill_providers:
+            for skill in skill_provider.list_skills():
+                if restriction is not None and skill.name not in restriction:
+                    continue
+                if skill.name in run.skills:
+                    raise self._fail(
+                        run,
+                        "configuration_error",
+                        f"skill '{skill.name}' is offered by more than one provider",
+                    )
+                run.skills[skill.name] = (skill, skill_provider)
+        if self._skill_providers:
+            run.emit.emit(
+                "skills.discovered",
+                {"skills": [f"{n}@{s.version}" for n, (s, _) in sorted(run.skills.items())]},
+            )
         return catalogue
 
     def _assemble_context(self, run: _Run, catalogue: dict[str, Any]) -> None:
@@ -275,6 +353,8 @@ class AgentRuntime:
                 run.emit.emit("plan.revised", {"steps": list(response.plan)})
             elif response.kind == "tool_call":
                 self._tool_call(run, catalogue, response)
+            elif response.kind == "load_skill":
+                self._load_skill(run, response)
             else:
                 result = self._evaluate(run, response)
                 if result is not None:
@@ -410,6 +490,51 @@ class AgentRuntime:
             Message(role=Role.TOOL, content=json.dumps(payload, default=str), trusted=False)
         )
 
+    def _load_skill(self, run: _Run, response: ModelResponse) -> None:
+        """Load skill instructions into context. Never changes permissions (ADR-12)."""
+        name = response.skill_name or ""
+        entry = run.skills.get(name)
+        if entry is None:
+            run.emit.emit("skill.denied", {"skill": name, "reason": "not discoverable"})
+            run.messages.append(
+                Message(
+                    role=Role.TOOL, content=json.dumps({"skill": name, "error": "unknown skill"})
+                )
+            )
+            return
+        spec, provider = entry
+        if name in run.loaded_skills:
+            run.messages.append(
+                Message(
+                    role=Role.TOOL, content=json.dumps({"skill": name, "note": "already loaded"})
+                )
+            )
+            return
+        try:
+            skill = provider.load(name)
+        except Exception as exc:  # noqa: BLE001
+            run.emit.emit("skill.failed", {"skill": name, "error": str(exc)})
+            run.messages.append(
+                Message(role=Role.TOOL, content=json.dumps({"skill": name, "error": "load failed"}))
+            )
+            return
+        run.loaded_skills.add(name)
+        run.emit.emit("skill.loaded", {"skill": name, "version": skill.spec.version})
+        # Maintainer-curated guidance; it is not a grant and is kept out of the system channel.
+        run.messages.append(
+            Message(
+                role=Role.USER,
+                content=json.dumps(
+                    {
+                        "skill": name,
+                        "version": skill.spec.version,
+                        "instructions": skill.instructions,
+                        "note": "Skills describe how to work; they do not grant any permission.",
+                    }
+                ),
+            )
+        )
+
     def _evaluate(self, run: _Run, response: ModelResponse) -> Result | None:
         """Evaluate and check a candidate result. ``None`` means: correction requested."""
         run.findings = response.findings
@@ -465,6 +590,7 @@ class AgentRuntime:
             model=run.definition.model,
             messages=tuple(run.messages),
             tools=tuple(spec for spec, _ in catalogue.values()),
+            skills=tuple(spec for spec, _ in run.skills.values()),
             stage=stage,  # type: ignore[arg-type]
         )
         try:

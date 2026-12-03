@@ -64,6 +64,7 @@ class ModelRequest(_Port):
     model: ModelRef
     messages: tuple[Message, ...]
     tools: tuple[ToolSpec, ...] = ()
+    skills: tuple[SkillSpec, ...] = ()
     stage: Literal["plan", "act"] = "act"
 
 
@@ -72,10 +73,12 @@ class ModelResponse(_Port):
 
     * ``plan``: an ordered list of intended steps.
     * ``tool_call``: a request to invoke ``tool_name`` with ``arguments``.
+    * ``load_skill``: load the instructions of skill ``skill_name``.
     * ``final``: the candidate result with ``deliverables``.
     """
 
-    kind: Literal["plan", "tool_call", "final"]
+    kind: Literal["plan", "tool_call", "load_skill", "final"]
+    skill_name: str | None = None
     plan: tuple[str, ...] = ()
     tool_name: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
@@ -114,6 +117,96 @@ class ToolProvider(Protocol):
     def list_tools(self) -> list[ToolSpec]: ...
 
     def invoke(self, name: str, arguments: dict[str, Any], idempotency_key: str) -> ToolResult: ...
+
+
+# --- skills ---------------------------------------------------------------
+
+
+class SkillSpec(_Port):
+    """A discoverable skill: how to do some kind of work (ADR-12)."""
+
+    name: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_.:-]+$")
+    version: str = "1"
+    description: str = ""
+
+
+class Skill(_Port):
+    spec: SkillSpec
+    instructions: str
+
+
+@runtime_checkable
+class SkillProvider(Protocol):
+    """A versioned skill catalogue maintained by authorised maintainers."""
+
+    def list_skills(self) -> list[SkillSpec]: ...
+
+    def load(self, name: str) -> Skill: ...
+
+
+# --- credentials ----------------------------------------------------------
+
+
+class Secret:
+    """A credential value that never prints itself (ADR-31).
+
+    Only tool adapters see the value; it is never placed in model context,
+    events or worker environments.
+    """
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        if not value:
+            raise ValueError("empty secret")
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret('[REDACTED]')"
+
+    __str__ = __repr__
+
+
+class CredentialDenied(Exception):
+    pass
+
+
+@runtime_checkable
+class CredentialBroker(Protocol):
+    """Hands short-lived credentials to adapters (Vault in Crows Nest)."""
+
+    def lease(self, credential_id: str, *, task_id: str, purpose: str) -> Secret: ...
+
+
+# --- task environment -----------------------------------------------------
+
+
+@runtime_checkable
+class TaskEnvironment(Protocol):
+    """Per-task resources (worker, workspaces) and the tools bound to them."""
+
+    @property
+    def tools(self) -> list[ToolProvider]: ...
+
+    def describe(self) -> dict[str, Any]: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class EnvironmentProvider(Protocol):
+    """Provisions an isolated environment for one task attempt (ADR-16, ADR-17)."""
+
+    def provision(self, request: EnvironmentRequest) -> TaskEnvironment: ...
+
+
+class EnvironmentRequest(_Port):
+    task_id: str
+    attempt_id: str
+    shared_workspaces: tuple[tuple[str, Literal["read", "write"]], ...] = ()
 
 
 # --- context --------------------------------------------------------------
@@ -155,3 +248,7 @@ class Clock(Protocol):
 class SystemClock:
     def now(self) -> datetime:
         return datetime.now(UTC)
+
+
+ModelRequest.model_rebuild()
+EnvironmentRequest.model_rebuild()

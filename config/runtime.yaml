@@ -11,5 +11,28 @@ policy:
   # Tools no task may execute, whatever an agent or task asks for.
   denied_tools: []
 
-# Directory of agent definitions, relative to this file. One agent per file.
-agents_dir: agents
+# Directories relative to this file.
+agents_dir: agents        # one agent definition per file
+skills_dir: skills        # one skill per file
+
+# Isolated workers for each task (ADR-36). Worker hardening (non-root,
+# read-only root filesystem, no capabilities, no network, no host sockets)
+# is fixed in code and cannot be turned off here.
+execution:
+  backend: none           # none | docker
+  image: crowsnest-runtime-worker:latest   # build with: make worker-image
+  workspace_root: ../var/workspaces
+  # user: "1000:1000"     # default: the non-root user running the runtime
+  command_timeout_seconds: 60
+  max_output_chars: 20000
+  limits:
+    cpus: 1
+    memory_mb: 1024
+    pids: 256
+    tmpfs_mb: 64
+
+# Credential id -> environment variable holding the secret, in the runtime's
+# own environment. Never put secret values in this file. Tools receive
+# secrets through the broker; agents and workers never see them.
+credentials: {}
+#   asana: CROWSNEST_ASANA_TOKEN

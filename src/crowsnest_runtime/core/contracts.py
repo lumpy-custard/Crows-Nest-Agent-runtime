@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import IntEnum, StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import (
@@ -72,6 +72,13 @@ SideEffect = Annotated[SideEffectLevel, BeforeValidator(_by_name(SideEffectLevel
 PriorityLevel = Annotated[Priority, BeforeValidator(_by_name(Priority))]
 
 
+class WorkspaceGrant(_Contract):
+    """Access to a shared task workspace (ADR-16). Private workspaces need no grant."""
+
+    workspace_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    mode: Literal["read", "write"] = "read"
+
+
 class CapabilityScope(_Contract):
     """What a task may do. Anything not granted here is denied (fail closed).
 
@@ -81,6 +88,15 @@ class CapabilityScope(_Contract):
 
     allowed_tools: frozenset[str] = frozenset()
     max_side_effect: SideEffect = SideEffectLevel.READ
+    shared_workspaces: tuple[WorkspaceGrant, ...] = ()
+
+    @field_validator("shared_workspaces")
+    @classmethod
+    def _unique_workspaces(cls, v: tuple[WorkspaceGrant, ...]) -> tuple[WorkspaceGrant, ...]:
+        ids = [g.workspace_id for g in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("each shared workspace may be granted only once")
+        return v
 
 
 class Limits(_Contract):
