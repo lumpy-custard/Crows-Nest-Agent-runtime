@@ -1,6 +1,6 @@
 """Durable runtime state: the task store and its implementations (ADR-38)."""
 
-from .sqlite import SQLiteTaskStore
+from .sqlite import SchemaTooNew, SQLiteTaskStore
 from .store import (
     BudgetExtension,
     Capacity,
@@ -22,6 +22,7 @@ __all__ = [
     "InvalidTransition",
     "Lease",
     "SQLiteTaskStore",
+    "SchemaTooNew",
     "StoreError",
     "TaskNotFound",
     "TaskRecord",

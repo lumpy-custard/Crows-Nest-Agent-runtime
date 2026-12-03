@@ -1,0 +1,53 @@
+# Pilot deployment of the runtime service (Phase 6, ADR-42). See docs/RUNBOOK.md.
+#
+# Expected on the host:
+#   /srv/agent-runtime/config/runtime.yaml   configuration (with agents/ beside it)
+#   /srv/agent-runtime/var                   state DB, results and worker workspaces
+#   /run/agent-runtime/secrets               secret files rendered by Vault Agent (0600)
+#   $XDG_RUNTIME_DIR/docker.sock             rootless Docker socket (docker worker backend)
+#
+# The var directory is mounted at the SAME path inside the container, because the
+# runtime asks the daemon to bind-mount task workspaces by host path.
+# Set RUNTIME_UID/RUNTIME_GID to the owner of those directories.
+name: agent-runtime
+services:
+  runtime:
+    image: crowsnest-agent-runtime:${RUNTIME_VERSION:-0.7.0}
+    user: "${RUNTIME_UID:-10001}:${RUNTIME_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    restart: unless-stopped
+    stop_grace_period: 2m
+    environment:
+      DOCKER_HOST: unix:///run/docker.sock
+    command:
+      - serve
+      - -c
+      - /srv/agent-runtime/config/runtime.yaml
+      - --workers
+      - "${RUNTIME_WORKERS:-2}"
+      - --log-format
+      - json
+    volumes:
+      - /srv/agent-runtime/config:/srv/agent-runtime/config:ro
+      - /srv/agent-runtime/var:/srv/agent-runtime/var:rw
+      - /run/agent-runtime/secrets:/run/agent-runtime/secrets:ro
+      - ${XDG_RUNTIME_DIR:?rootless docker socket directory}/docker.sock:/run/docker.sock
+    ports:
+      # Backbone delivery endpoint. Bind to the address Backbone reaches, never to an
+      # untrusted interface: deliveries are unauthenticated (ADR-41).
+      - "${RUNTIME_INTAKE_BIND:-127.0.0.1}:8090:8090"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/ready',timeout=4).status==200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "5"}

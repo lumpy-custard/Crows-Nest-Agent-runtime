@@ -7,7 +7,7 @@ kind: ServiceManifest
 metadata:
   id: agent-runtime
   name: Crow's Nest Generic Agent Runtime
-  version: 0.6.0
+  version: 0.7.0
   owner: first-party
 spec:
   serviceContract:

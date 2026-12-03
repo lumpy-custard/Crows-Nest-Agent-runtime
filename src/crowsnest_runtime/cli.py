@@ -23,6 +23,9 @@ Crows Nest service (ADR-41):
 
     crowsnest-runtime serve [--workers N]            intake, workers and Backbone publishing
     crowsnest-runtime publish                        publish pending events to Backbone once
+    crowsnest-runtime status [--json]                queue, escalations, publishing lag
+    crowsnest-runtime prune [--apply]                apply retention windows (dry run by default)
+    crowsnest-runtime backup FILE                    consistent online copy of the state database
 
 Agent definitions (ADR-40):
 
@@ -50,6 +53,7 @@ from uuid import UUID
 from .adapters.sinks import FanOutEventSink, InMemoryEventSink, JsonlEventSink
 from .config import ConfigError, load_config, load_task
 from .core.contracts import Priority, Result, TaskStatus
+from .state import SchemaTooNew
 
 DEFAULT_CONFIG = "config/runtime.yaml"
 EXIT = {
@@ -420,6 +424,146 @@ def _integration_parts(cfg: Any, store: Any):
     return publisher, handler
 
 
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            "level": record.levelname.lower(),
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            entry["error"] = self.formatException(record.exc_info)[-2_000:]
+        return json.dumps(entry)
+
+
+def _configure_logging(fmt: str) -> None:
+    handler = logging.StreamHandler()
+    if fmt == "json":
+        handler.setFormatter(_JsonFormatter())
+    else:
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = cfg.build_store()
+    try:
+        stats = store.stats()
+    finally:
+        store.close()
+    if args.json:
+        _out(json.dumps(stats, indent=2))
+        return 0
+    tasks = ", ".join(f"{k} {v}" for k, v in stats["tasks"].items() if v) or "none"
+    _out(f"tasks:              {tasks}")
+    _out(f"oldest queued:      {stats['oldest_queued_seconds']:.0f}s")
+    _out(f"expired leases:     {stats['expired_leases']}")
+    _out(f"awaiting approval:  {stats['awaiting_approval']}")
+    _out(f"awaiting answers:   {stats['awaiting_input']}")
+    _out(f"uncertain actions:  {stats['uncertain_actions']}")
+    lag = stats["publish_lag"]
+    _out(f"backbone lag:       {'not publishing' if lag is None else f'{lag} event(s)'}")
+    _out(f"publish failures:   {stats['publish_failures']}")
+    attention = stats["uncertain_actions"] or stats["publish_failures"] or stats["expired_leases"]
+    return 1 if attention else 0
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    """Apply the retention windows from ``retention:`` (dry run unless --apply)."""
+    import shutil
+    import time as _time
+    from datetime import UTC, datetime, timedelta
+
+    cfg = load_config(args.config)
+    ret = cfg.runtime.retention
+    now = datetime.now(UTC)
+
+    def before(days: int | None):
+        return None if days is None else now - timedelta(days=days)
+
+    if all(v is None for v in ret.model_dump().values()):
+        _out("no retention windows are configured (retention: in runtime.yaml); nothing to do")
+        return 0
+    store = cfg.build_store()
+    try:
+        removed_dirs = removed_files = 0
+        if ret.outputs_days is not None:
+            cutoff = before(ret.outputs_days)
+            finished = {
+                str(r.task_id)
+                for st in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+                for r in store.list_tasks(st)
+                if r.updated_at < cutoff
+            }
+            tasks_root = cfg.resolve(cfg.runtime.execution.workspace_root) / "tasks"
+            if tasks_root.is_dir():
+                for d in tasks_root.iterdir():
+                    if d.is_dir() and not d.is_symlink() and d.name in finished:
+                        removed_dirs += 1
+                        if args.apply:
+                            shutil.rmtree(d)
+            results = cfg.resolve(cfg.runtime.results_dir)
+            if results.is_dir():
+                limit = _time.time() - ret.outputs_days * 86_400
+                for f in results.glob("*.json*"):
+                    if f.is_file() and not f.is_symlink() and f.stat().st_mtime < limit:
+                        removed_files += 1
+                        if args.apply:
+                            f.unlink()
+        counts = store.prune(
+            checkpoints_before=before(ret.checkpoints_days),
+            events_before=before(ret.events_days),
+            tasks_before=before(ret.tasks_days),
+            inbox_before=before(ret.inbox_days),
+            publishing=cfg.runtime.integration.backbone is not None,
+            apply=args.apply,
+        )
+    finally:
+        store.close()
+    verb = "removed" if args.apply else "would remove"
+    parts = [f"{n} {k}" for k, n in counts.items()]
+    parts += [f"{removed_dirs} task output dir(s)", f"{removed_files} result file(s)"]
+    _out(f"{verb}: " + ", ".join(parts))
+    if not args.apply:
+        _out("dry run: pass --apply to delete")
+    return 0
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    """Consistent online copy of the state database (SQLite backup API)."""
+    import sqlite3
+
+    cfg = load_config(args.config)
+    if cfg.runtime.service.store.backend != "sqlite":
+        raise ConfigError("backup supports the sqlite store only")
+    source = cfg.resolve(cfg.runtime.service.store.path)
+    if not source.is_file():
+        raise ConfigError(f"no database at {source}")
+    target = Path(args.file).resolve()
+    if target.exists():
+        raise ConfigError(f"{target} already exists; choose a new file")
+    if target == source:
+        raise ConfigError("the backup must not overwrite the database")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    dst = sqlite3.connect(target)
+    try:
+        src.backup(dst)
+        ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
+        versions = [r[0] for r in dst.execute("SELECT version FROM schema_migrations ORDER BY 1")]
+    finally:
+        src.close()
+        dst.close()
+    os.chmod(target, 0o600)
+    if ok != "ok":
+        _err(f"backup integrity check failed: {ok}")
+        return 1
+    _out(f"backup written to {target} (schema {versions[-1] if versions else 'none'})")
+    return 0
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     store = cfg.build_store()
@@ -444,9 +588,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .integration.server import RuntimeServer
     from .service import ExecutionService, StoreEventSink
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    _configure_logging(args.log_format)
     cfg = load_config(args.config)
     store = cfg.build_store()
     runtime = cfg.build_runtime(StoreEventSink(store), store=store)
@@ -459,7 +601,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
         for i in range(args.workers)
     ]
+    svc = cfg.runtime.service
+    if args.workers > svc.max_concurrent:
+        _err(
+            f"note: {args.workers} workers but service.max_concurrent is {svc.max_concurrent} "
+            f"({svc.reserved_for_directors} reserved for directors); extra workers stay idle"
+        )
     publisher, handler = _integration_parts(cfg, store)
+    from .integration.metrics import ProcessMetrics, render
+
+    process_metrics = ProcessMetrics()
     intake = None
     if handler is not None:
 
@@ -470,12 +621,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
             except Exception:  # noqa: BLE001
                 return False
 
-        intake = make_server(handler, cfg.runtime.integration.intake, ready=ready)
+        intake = make_server(
+            handler,
+            cfg.runtime.integration.intake,
+            ready=ready,
+            metrics=lambda: render(store.stats(), process_metrics),
+        )
     server = RuntimeServer(
         services,
         intake_server=intake,
         publisher=publisher,
         poll_seconds=args.poll_seconds,
+        metrics=process_metrics,
     )
 
     def on_signal(signum, _frame):
@@ -813,7 +970,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--worker-id", default=None)
     p.add_argument("--poll-seconds", type=float, default=1.0)
+    p.add_argument("--log-format", choices=("text", "json"), default="text")
     p.set_defaults(func=cmd_serve)
+
+    p = with_config(sub.add_parser("prune", help="apply retention windows (dry run by default)"))
+    p.add_argument("--apply", action="store_true", help="actually delete")
+    p.set_defaults(func=cmd_prune)
+
+    p = with_config(sub.add_parser("backup", help="consistent online copy of the state database"))
+    p.add_argument("file")
+    p.set_defaults(func=cmd_backup)
+
+    p = with_config(
+        sub.add_parser("status", help="operational status (exit 1 if attention needed)")
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
 
     p = with_config(sub.add_parser("publish", help="publish pending events to Backbone once"))
     p.set_defaults(func=cmd_publish)
@@ -863,7 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except ConfigError as exc:
+    except (ConfigError, SchemaTooNew) as exc:
         _err(f"error: {exc}")
         return 1
 

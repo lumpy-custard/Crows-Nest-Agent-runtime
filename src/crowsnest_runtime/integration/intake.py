@@ -62,6 +62,7 @@ class IntakeConfig(_Strict):
     accept_remote_approvals: bool = False
     accept_remote_answers: bool = True
     max_body_bytes: int = Field(default=1_000_000, ge=1_024, le=20_000_000)
+    read_timeout_seconds: float = Field(default=15.0, gt=0, le=300)
 
 
 class Delivery(BaseModel):
@@ -137,7 +138,9 @@ class DeliveryHandler:
         with self._lock:  # one delivery at a time keeps dedupe and effects simple
             seen = self._store.inbox_seen(delivery.event_id)  # type: ignore[attr-defined]
             if seen is not None:
-                return Outcome(outcome="duplicate", detail=f"already {seen[0]}: {seen[1]}")
+                return Outcome(
+                    outcome="duplicate", detail=f"already {seen[0]}: {seen[1]}", task_id=seen[2]
+                )
             if delivery.event_type not in CONSUMED:
                 outcome = Outcome(outcome="ignored", detail="not a runtime request")
             else:
@@ -325,15 +328,20 @@ def make_server(
     config: IntakeConfig,
     *,
     ready: Callable[[], bool] = lambda: True,
+    metrics: Callable[[], str] | None = None,
 ) -> ThreadingHTTPServer:
-    """An HTTP server for Backbone deliveries plus ``/health`` and ``/ready``."""
+    """An HTTP server for Backbone deliveries plus ``/health``, ``/ready`` and ``/metrics``."""
 
     class _Handler(BaseHTTPRequestHandler):
         server_version = "crowsnest-agent-runtime"
         sys_version = ""
+        # A client that stalls (or sends less than its Content-Length) cannot hold
+        # a thread: socket reads time out.
+        timeout = config.read_timeout_seconds
 
         def log_message(self, fmt: str, *args: Any) -> None:  # route to logging
-            log.info("intake %s", fmt % args)
+            probe = self.path in ("/health", "/ready", "/metrics")
+            log.log(logging.DEBUG if probe else logging.INFO, "intake %s", fmt % args)
 
         def _send(self, status: int, body: dict[str, Any]) -> None:
             data = json.dumps(body).encode("utf-8")
@@ -349,6 +357,13 @@ def make_server(
             elif self.path == "/ready":
                 ok = ready()
                 self._send(200 if ok else 503, {"status": "ready" if ok else "not_ready"})
+            elif self.path == "/metrics" and metrics is not None:
+                data = metrics().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             else:
                 self._send(404, {"error": "not_found"})
 
@@ -363,10 +378,19 @@ def make_server(
             if length <= 0 or length > config.max_body_bytes:
                 self._send(413 if length > 0 else 400, {"error": "bad_length"})
                 return
-            raw = self.rfile.read(length)
+            try:
+                raw = self.rfile.read(length)
+            except OSError:  # includes the read timeout
+                self.close_connection = True
+                return
+            if len(raw) < length:
+                self._send(400, {"error": "truncated_body"})
+                return
             try:
                 delivery = Delivery.model_validate(json.loads(raw))
-            except (ValueError, ValidationError):
+            except (ValueError, ValidationError, RecursionError):
+                # Malformed or hostile (e.g. deeply nested) bodies are final: a 400
+                # stops Backbone redelivering a poison message.
                 self._send(400, {"error": "invalid_delivery"})
                 return
             try:
@@ -378,4 +402,11 @@ def make_server(
             # 200 for every recorded outcome: a rejection is final, not retryable.
             self._send(200, outcome.model_dump(mode="json"))
 
-    return ThreadingHTTPServer((config.host, config.port), _Handler)
+    return _IntakeServer((config.host, config.port), _Handler)
+
+
+class _IntakeServer(ThreadingHTTPServer):
+    # The stdlib default backlog (5) makes bursts of deliveries wait for a TCP
+    # SYN retransmit (~1 s); found by the Phase 6 load profile.
+    request_queue_size = 128
+    daemon_threads = True

@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.7.0] — Unreleased — Phase 6: pilot hardening
+### Added
+- **Observability.** `/metrics` (Prometheus text) on the intake listener: task states, queue age, expired leases, pending approvals and questions, uncertain actions, Backbone publish lag and refusals, deliveries, and attempt counters and durations. Also `status [--json]` (exits 1 when attention is needed) and `serve --log-format json`.
+- **Retention.** `retention:` windows and the `prune [--apply]` command, for finished tasks only. Events not yet offered to Backbone are kept.
+- **Backups.** The `backup FILE` command makes a consistent online copy, checks its integrity and sets mode 0600.
+- **Packaging.** Non-root runtime image (`docker/runtime.Dockerfile`, `make runtime-image`), `deploy/compose.yaml` (hardened, rootless Docker) and `deploy/systemd/agent-runtime.service`.
+- **Load profile.** `tools/load_profile.py` (`make load-profile`).
+- **Adversarial tests.** `tests/test_adversarial.py`.
+- **Docs.** `RUNBOOK.md`, `RELEASE.md`, `SLO.md`, `PILOT-READINESS.md` and ADR-42.
+### Changed
+- A release refuses to run on a database migrated by a newer release (`SchemaTooNew`).
+- Duplicate deliveries report the task they refer to.
+- `serve` warns when `--workers` exceeds `service.max_concurrent`.
+- Health and metrics probes log at debug level.
+### Fixed
+- Bursts of deliveries no longer wait about 1 s for a TCP retransmit (intake listen backlog 5 → 128).
+- Deeply nested JSON deliveries get a final 400. Previously the connection dropped and Backbone would redeliver forever.
+- A client that stalls mid-body can no longer hold an intake thread (`intake.read_timeout_seconds`, default 15).
+### Schema
+- No new migrations.
+
 ## [0.6.0] — Unreleased — Phase 5: Crows Nest integration
 ### Added
 - `crowsnest-runtime serve`: Backbone delivery intake, execution workers and Backbone publishing in one process, with graceful shutdown.

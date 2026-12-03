@@ -1,10 +1,10 @@
-.PHONY: test lint worker-image test-docker certify
+.PHONY: test lint worker-image test-docker certify runtime-image load-profile
 
 test:
 	python3 -m pytest -q
 
 lint:
-	ruff check src tests && ruff format --check src tests
+	ruff check src tests tools && ruff format --check src tests tools
 
 worker-image:
 	docker build -f docker/worker.Dockerfile -t crowsnest-runtime-worker:latest docker
@@ -16,3 +16,12 @@ test-docker: worker-image
 # (CROWSNEST_BACKBONE_REF, default ../Crows-Nest-Backbone).
 certify:
 	CROWSNEST_CERTIFY=1 python3 -m pytest -q tests/test_service_contract.py
+
+VERSION = $(shell python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+
+runtime-image:
+	docker build -f docker/runtime.Dockerfile -t crowsnest-agent-runtime:$(VERSION) .
+
+# Throughput and latency profile with a stub model (no network beyond localhost).
+load-profile:
+	python3 tools/load_profile.py --tasks 200 --workers 4

@@ -2,7 +2,7 @@
 
 A reusable, locally deployable agent execution engine for Crows Nest directors (Penny, Ava), specialists and validators. The core runs on its own; Crows Nest services are reached through replaceable adapters.
 
-**Status:** Phases 1–5 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: Crows Nest use needs governed registration and grants (ADR-41), and the durable store is single-host SQLite until PostgreSQL is added.
+**Status:** Phases 1–6 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Ready for a supervised single-host pilot once the [pilot readiness review](docs/PILOT-READINESS.md) is signed off. Crows Nest use needs governed registration and grants (ADR-41), and the durable store is single-host SQLite until PostgreSQL is added.
 
 Start with the [design package](docs/README.md).
 
@@ -65,6 +65,17 @@ crowsnest-runtime show <task-id> --events
 ```
 If a worker dies, its lease lapses and the next `work` resumes the task from its last checkpoint without repeating recorded actions.
 
+### Operating it
+See [RUNBOOK.md](docs/RUNBOOK.md), [RELEASE.md](docs/RELEASE.md) and [SLO.md](docs/SLO.md) (ADR-42).
+```bash
+crowsnest-runtime status [--json]       # queue, escalations, publish lag; exit 1 = needs a person
+curl -s localhost:8090/metrics          # Prometheus metrics (with serve)
+crowsnest-runtime prune [--apply]       # apply retention: windows (dry run by default)
+crowsnest-runtime backup backups/rt.db  # consistent online copy
+make runtime-image                      # non-root service image; deploy/compose.yaml, deploy/systemd/
+make load-profile                       # throughput/latency profile with a stub model
+```
+
 ### Crows Nest service
 `serve` runs the runtime as a Crows Nest service (ADR-41). It runs the Backbone delivery endpoint, workers, and publishing of milestones and results to Backbone. See `examples/crowsnest/runtime.yaml`.
 ```bash
@@ -105,6 +116,7 @@ All configuration is YAML and validated strictly: an unknown or misspelt key is 
 - `validation.validator` names the validator-role definition used for independent review.
 - `integration:` (optional) sets `backbone` (publishing endpoint, TLS/mTLS files, security labels), `intake` (listen address, `directors` mapping source services to directors, remote answers/approvals), `capabilities` (Broker, services and the tools offered to agents) and `human_requests`.
 - `credentials:` values may also be `{file: path}` for secrets rendered by Vault Agent.
+- `retention:` (optional) sets day windows: `checkpoints_days`, `events_days`, `tasks_days`, `inbox_days` and `outputs_days`, applied by `prune`.
 - `config/skills/<name>.yaml` holds one skill: versioned instructions an agent can load on demand. Skills never grant permissions.
 - `execution:` in `runtime.yaml` turns on Docker workers (`backend: docker`) and sets the image, workspace root and resource limits. Worker hardening cannot be configured off.
 - `credentials:` in `runtime.yaml` maps a credential id to the *name* of an environment variable. Secret values never go in config files.
