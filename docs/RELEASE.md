@@ -1,6 +1,6 @@
 # Release and rollback procedure
 
-**Status:** Proposed for approval (Phase 6 exit gate, ADR-42).
+**Status:** Approved by the platform owner, 2026-12-03 (Phase 6 exit gate, ADR-42).
 
 ## Versioning
 - Semantic versions in `pyproject.toml`, `service.yaml` and `CHANGELOG.md`, kept equal.

@@ -1,6 +1,6 @@
 # Pilot readiness review
 
-**Status:** Awaiting human review. This checklist is the Phase 6 exit gate: "Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established." Engineering has prepared the evidence. The decisions marked **Decision** belong to the platform owner.
+**Status:** Reviewed by the platform owner on 2026-12-03. The decisions are recorded below; governed registration and the director client change are in progress, owned by the platform owner. This checklist is the Phase 6 exit gate: "Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established." Engineering has prepared the evidence. The decisions marked **Decision** belong to the platform owner.
 
 ## Evidence prepared (engineering)
 - [x] **Phases 1–6 implemented and merged**, each through a reviewed PR verified from a clean worktree.
@@ -24,7 +24,17 @@
 - [x] **Load baseline** ([SLO.md](SLO.md)).
 - [x] **Proposed procedures:** release and rollback ([RELEASE.md](RELEASE.md)) and SLO targets ([SLO.md](SLO.md)).
 
-## Decisions for the platform owner
+## Decisions (2026-12-03, platform owner)
+| # | Topic | Decision |
+|---|---|---|
+| 1 | Delivery authentication | Accepted for the pilot with the intake bound to the Backbone delivery network and remote approvals off. Authentication is requested from Backbone in [Crows-Nest-Backbone#123](https://github.com/lumpy-custard/Crows-Nest-Backbone/issues/123). |
+| 2 | Governed registration and grants | Owner will do this. |
+| 3 | Director client change (Interface Agent) | Owner will do this. |
+| 4 | Rootless Docker on the pilot host | Accepted. |
+| 5 | Retention windows | Deferred until an archive process exists. No `retention:` is configured, so `prune` deletes nothing. Backups continue. |
+| 6 | Release and rollback procedure, SLO targets, pilot scope | Approved. Pilot scope is fixed with the registration in item 2. |
+
+## Decisions that were put to the platform owner
 1. **Delivery authentication (ADR-41).**
    - The gap: Backbone posts deliveries without authentication, so anything that can reach the intake can act as a director within that director's limits.
    - Options:

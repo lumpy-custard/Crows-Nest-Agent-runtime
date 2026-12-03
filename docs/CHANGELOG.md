@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.7.0] — Unreleased — Phase 6: pilot hardening
+## [0.7.0] — 2026-12-03 — Phase 6: pilot hardening
 ### Added
 - **Observability.** `/metrics` (Prometheus text) on the intake listener: task states, queue age, expired leases, pending approvals and questions, uncertain actions, Backbone publish lag and refusals, deliveries, and attempt counters and durations. Also `status [--json]` (exits 1 when attention is needed) and `serve --log-format json`.
 - **Retention.** `retention:` windows and the `prune [--apply]` command, for finished tasks only. Events not yet offered to Backbone are kept.
@@ -21,7 +21,7 @@
 ### Schema
 - No new migrations.
 
-## [0.6.0] — Unreleased — Phase 5: Crows Nest integration
+## [0.6.0] — 2026-12-03 — Phase 5: Crows Nest integration (released with 0.7.0)
 ### Added
 - `crowsnest-runtime serve`: Backbone delivery intake, execution workers and Backbone publishing in one process, with graceful shutdown.
 - Backbone delivery intake (`agent-runtime.task.requested`, `task.control-requested`, `human-input.provided`, optional `approval.decided`) with director scoping, at-least-once dedupe, idempotent task submission and `request.rejected` reports.

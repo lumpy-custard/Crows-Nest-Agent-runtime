@@ -1,6 +1,6 @@
 # Service level objectives (pilot)
 
-**Status:** Proposed targets for approval (Phase 6 exit gate, ADR-42). The baseline below was measured on one development host. Re-baseline on the pilot host with `make load-profile` before the pilot starts.
+**Status:** Targets approved by the platform owner, 2026-12-03 (Phase 6 exit gate, ADR-42). The baseline below was measured on one development host. Re-baseline on the pilot host with `make load-profile` before the pilot starts.
 
 The runtime's own objectives exclude model time. How long a model takes depends on the LLM Gateway and the model, so the end-to-end objectives below are stated per model turn.
 
