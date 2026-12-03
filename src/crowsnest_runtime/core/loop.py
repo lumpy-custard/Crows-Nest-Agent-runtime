@@ -27,7 +27,8 @@ from uuid import UUID, uuid4
 
 from ..policy.gate import EffectiveScope, GlobalPolicy, PolicyGate, UnknownRiskClass
 from ..registry.definitions import AgentDefinition, DefinitionSource, DefinitionUnavailable
-from ..validation.deterministic import check_deliverables
+from ..validation.checks import CheckRegistry, CheckSpec
+from ..validation.pipeline import validate_candidate
 from .contracts import (
     ActionOutcome,
     ActionRecord,
@@ -38,6 +39,7 @@ from .contracts import (
     SideEffectLevel,
     TaskContract,
     TaskStatus,
+    ValidationRecord,
     ValidationStatus,
 )
 from .events import EventEmitter
@@ -62,6 +64,7 @@ from .ports import (
     ToolProvider,
     ToolResult,
     ToolSpec,
+    ValidationEnvironment,
 )
 from .review import ReviewRequest, ReviewUnavailable, ReviewVerdict, Validator
 
@@ -104,6 +107,9 @@ class _Run:
     conflicts: Counter[str] = field(default_factory=Counter)
     last_failure: str | None = None
     failure_repeats: int = 0
+    # Registered checks this task's results must pass, with their parameters (ADR-43).
+    checks: list[tuple[CheckSpec, dict[str, Any]]] = field(default_factory=list)
+    evidence: list[ValidationRecord] = field(default_factory=list)
 
     def usage(self) -> ResourceUsage:
         return ResourceUsage(
@@ -163,9 +169,11 @@ class AgentRuntime:
         global_policy: GlobalPolicy | None = None,
         clock: Clock | None = None,
         validator: Validator | None = None,
+        checks: CheckRegistry | None = None,
     ) -> None:
         self._registry = registry
         self._validator = validator
+        self._checks = checks
         self._models = models
         self._providers = list(tools)
         self._skill_providers = list(skills)
@@ -261,6 +269,21 @@ class AgentRuntime:
                 "validator_unavailable",
                 "independent review is required but no validator is configured",
             )
+        # Checks named by the task, then those operator policy requires (ADR-43).
+        wanted: dict[str, dict[str, Any]] = {
+            c.id: dict(c.params) for c in contract.validation_policy.checks
+        }
+        for check_id in sorted(scope.required_checks):
+            wanted.setdefault(check_id, {})
+        unknown = sorted(c for c in wanted if self._checks is None or c not in self._checks)
+        if unknown:
+            raise reject("unknown_check", f"check(s) {unknown} are not registered")
+        checks = [(self._checks.get(c), params) for c, params in wanted.items()]  # type: ignore[union-attr]
+        if (checks or any(d.is_file for d in contract.deliverables)) and self._environment is None:
+            raise reject(
+                "environment_unavailable",
+                "file deliverables and checks need an execution environment",
+            )
         grants = contract.capability_scope.shared_workspaces
         if (
             any(g.mode == "write" for g in grants)
@@ -281,6 +304,7 @@ class AgentRuntime:
             attempt_id=attempt_id,
             emit=emit,
             journal=journal,
+            checks=checks,  # type: ignore[arg-type]
         )
         emit.emit(
             "task.started",
@@ -745,24 +769,43 @@ class AgentRuntime:
         """Evaluate and check a candidate result. ``None`` means: correction requested."""
         run.findings = response.findings
         run.emit.emit("result.proposed", {"deliverables": sorted(response.deliverables)})
-        report = check_deliverables(run.contract, response.deliverables)
+        env = run.environment if isinstance(run.environment, ValidationEnvironment) else None
+        report = validate_candidate(
+            run.contract, response.deliverables, env=env, checks=run.checks, cycle=run.corrections
+        )
+        checks = list(report.stages)
         deficiencies = list(report.deficiencies)
-        checks = ["deliverables"]
+        reviewer = None
+        if report.malfunction is not None:
+            # A check that cannot give a verdict means no acceptance (ADR-43).
+            self._record(run, checks, report, [f"validation could not run: {report.malfunction}"])
+            raise self._fail(
+                run,
+                "validation_unavailable",
+                report.malfunction,
+                outstanding=("deterministic validation did not produce a verdict",),
+                validation=ValidationStatus.FAILED,
+            )
         if report.passed and run.scope.independent_review:
-            verdict = self._review(run, response)
+            verdict = self._review(run, response, report)
+            reviewer = verdict.reviewer
             checks.append(f"independent_review:{verdict.reviewer}")
             deficiencies = [f"review: {d}" for d in verdict.deficiencies]
+        record = self._record(run, checks, report, deficiencies, reviewer)
         if not deficiencies:
-            run.emit.emit("validation.passed", {"checks": checks})
+            run.emit.emit("validation.passed", {"checks": checks, "evidence": _evidence(record)})
             result = Result(
                 task_id=run.contract.task_id,
                 attempt_id=run.attempt_id,
                 status=TaskStatus.COMPLETED,
-                deliverables=dict(response.deliverables),
+                # Canonical deliverables: structured ones are the content the runtime read.
+                deliverables=dict(report.deliverables),
                 findings=response.findings,
                 action_ledger=tuple(run.ledger),
                 resource_usage=run.usage(),
                 validation_status=ValidationStatus.PASSED,
+                artifacts=tuple(report.artifacts),
+                validation_evidence=tuple(run.evidence),
             )
             # The outcome travels with the event so publishers need no store lookups (ADR-41).
             run.emit.emit(
@@ -771,13 +814,20 @@ class AgentRuntime:
                     "attempt_id": str(run.attempt_id),
                     "validation_status": result.validation_status.value,
                     "deliverables": result.deliverables,
+                    "artifacts": [
+                        a.model_dump(include={"name", "path", "sha256", "bytes", "media_type"})
+                        for a in result.artifacts
+                    ],
                     "findings": list(result.findings),
                     "usage": result.resource_usage.model_dump(),
                 },
             )
             return result
 
-        run.emit.emit("validation.failed", {"checks": checks, "deficiencies": deficiencies})
+        run.emit.emit(
+            "validation.failed",
+            {"checks": checks, "deficiencies": deficiencies, "evidence": _evidence(record)},
+        )
         if run.corrections >= run.contract.validation_policy.max_correction_cycles:
             raise self._fail(
                 run,
@@ -811,14 +861,37 @@ class AgentRuntime:
         )
         return None
 
-    def _review(self, run: _Run, response: ModelResponse) -> ReviewVerdict:
+    def _record(
+        self,
+        run: _Run,
+        stages: list[str],
+        report: Any,
+        deficiencies: list[str],
+        reviewer: str | None = None,
+    ) -> ValidationRecord:
+        """Durable evidence of this validation pass (ADR-43); kept across corrections."""
+        record = ValidationRecord(
+            cycle=run.corrections,
+            passed=not deficiencies,
+            stages=tuple(stages),
+            deficiencies=tuple(d[:1_000] for d in deficiencies[:100]),
+            artifacts=tuple(report.artifacts),
+            checks=tuple(report.checks),
+            reviewer=reviewer,
+        )
+        run.evidence.append(record)
+        return record
+
+    def _review(self, run: _Run, response: ModelResponse, report: Any) -> ReviewVerdict:
         assert self._validator is not None
         run.emit.emit("review.requested", {"cycle": run.corrections})
         try:
             verdict = self._validator.review(
                 ReviewRequest(
                     contract=run.contract,
-                    deliverables=dict(response.deliverables),
+                    deliverables=dict(report.deliverables),
+                    files=dict(report.texts),
+                    checks_passed=tuple(f"{c.id}@v{c.version}" for c in report.checks),
                     findings=response.findings,
                     correction_cycle=run.corrections,
                 )
@@ -860,6 +933,7 @@ class AgentRuntime:
                 usage=run.usage(),
                 corrections=run.corrections,
                 findings=run.findings,
+                validation_evidence=tuple(run.evidence),
                 configuration_version=f"{run.definition.name}@v{run.definition.version}",
             )
         )
@@ -883,6 +957,7 @@ class AgentRuntime:
         run.tokens = cp.usage.model_tokens
         run.corrections = cp.corrections
         run.findings = cp.findings
+        run.evidence = list(cp.validation_evidence)
         run.checkpoint_seq = cp.sequence
         run.ledger = [a.record for a in resume.actions]
         if [r.sequence for r in run.ledger] != list(range(len(run.ledger))):
@@ -1054,6 +1129,7 @@ class AgentRuntime:
             resource_usage=run.usage(),
             validation_status=validation,
             failure_report=report,
+            validation_evidence=tuple(run.evidence),
         )
         event = {
             TaskStatus.PAUSED: "task.paused",
@@ -1099,3 +1175,17 @@ def _tool_call_message(name: str, arguments: dict[str, Any]) -> Message:
 
 def _denied_message(name: str, reason: str) -> Message:
     return Message(role=Role.TOOL, content=json.dumps({"tool": name, "denied": reason}))
+
+
+def _evidence(record: ValidationRecord) -> dict[str, Any]:
+    """Event form of a validation record: hashes and verdicts, no file content."""
+    return {
+        "cycle": record.cycle,
+        "stages": list(record.stages),
+        "artifacts": [
+            a.model_dump(include={"name", "path", "sha256", "bytes", "media_type"})
+            for a in record.artifacts
+        ],
+        "checks": [c.model_dump() for c in record.checks],
+        "reviewer": record.reviewer,
+    }

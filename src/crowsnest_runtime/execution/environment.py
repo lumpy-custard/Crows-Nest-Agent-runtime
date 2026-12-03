@@ -5,9 +5,17 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from ..core.ports import EnvironmentRequest, ToolProvider
+from ..core.ports import (
+    CapturedFile,
+    CheckRun,
+    CheckRunResult,
+    CheckUnavailable,
+    EnvironmentRequest,
+    ToolProvider,
+)
+from .evidence import normalise_output_path, read_output_file, store_copy
 from .files import WorkspaceFiles
-from .spec import ExecutionBackend, Mount, ResourceLimits, WorkerHandle, WorkerSpec
+from .spec import BackendError, ExecutionBackend, Mount, ResourceLimits, WorkerHandle, WorkerSpec
 from .terminal import TerminalTool
 from .workspace import TaskWorkspace, WorkspaceManager
 
@@ -37,6 +45,7 @@ class ContainerEnvironment:
         self._tools = tools
         self._spec = spec
         self._closed = False
+        self._checks_run = 0
         self.retained_outputs: list[str] = []
 
     @property
@@ -55,6 +64,74 @@ class ContainerEnvironment:
             "mounts": [{"target": m.target, "read_only": m.read_only} for m in self._spec.mounts],
             "outputs_dir": str(self._workspace.out),
         }
+
+    # ----------------------------------------------------- validation (ADR-43)
+
+    def _evidence_dir(self, cycle: int):
+        return self._workspace.root / "evidence" / f"cycle-{cycle}"
+
+    def capture(self, name: str, path: str, *, max_bytes: int, cycle: int) -> CapturedFile:
+        relative = normalise_output_path(path)
+        captured = read_output_file(self._workspace.out, relative, max_bytes)
+        copy = store_copy(self._evidence_dir(cycle), name, captured)
+        return CapturedFile(
+            path=f"/out/{relative}",
+            retained=str(copy.relative_to(self._workspaces.root)),
+            check_path=f"/evidence/{name}/{relative.name}",
+            sha256=captured.sha256,
+            size=len(captured.content),
+            content=captured.content,
+        )
+
+    def run_check(self, run: CheckRun) -> CheckRunResult:
+        """Run a registered check in a fresh worker that sees only evidence and inputs."""
+        evidence = self._evidence_dir(run.cycle)
+        evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._checks_run += 1
+        attempt = self._spec.labels.get("io.crowsnest.runtime.attempt_id", "x")
+        try:
+            mounts = [
+                Mount(source=evidence, target="/evidence", read_only=True),
+                Mount(source=run.code_dir, target="/check", read_only=True),
+            ]
+            mounts += [
+                Mount(source=s.path, target=f"/shared/{s.workspace_id}", read_only=True)
+                for s in self._workspace.shared
+            ]
+            spec = WorkerSpec(
+                name=f"cn-chk-{attempt[:24]}-{run.cycle}-{self._checks_run}".lower(),
+                image=run.image or self._spec.image,
+                mounts=tuple(mounts),
+                workdir="/tmp",
+                user=self._spec.user,
+                limits=self._spec.limits,
+                labels={**self._spec.labels, "io.crowsnest.runtime.role": "check"},
+                env={"HOME": "/tmp"},
+            )
+        except ValueError as exc:
+            raise CheckUnavailable(f"check {run.check_id} cannot be isolated: {exc}") from None
+        try:
+            handle = self._backend.start(spec)
+        except BackendError as exc:
+            raise CheckUnavailable(f"check {run.check_id} could not start: {exc}") from None
+        try:
+            res = self._backend.exec(
+                handle,
+                list(run.command),
+                timeout_s=run.timeout_s,
+                max_output=run.max_output,
+                stdin=run.stdin,
+            )
+        except BackendError as exc:
+            raise CheckUnavailable(f"check {run.check_id} failed to run: {exc}") from None
+        finally:
+            try:
+                self._backend.destroy(handle)
+            except BackendError:
+                pass  # reaped with the task's workers later
+        return CheckRunResult(
+            exit_code=res.exit_code, stdout=res.stdout, stderr=res.stderr, timed_out=res.timed_out
+        )
 
     def close(self) -> None:
         """Destroy the worker and scratch space; keep outputs. Safe to call twice."""

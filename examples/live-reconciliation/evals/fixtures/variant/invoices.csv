@@ -1,0 +1,9 @@
+invoice_id,customer,invoice_date,amount_aud
+INV-2001,Test Kestrel Supplies,2026-11-02,980.00
+INV-2002,Sample Wattle Foods,2026-11-03,2400.00
+INV-2003,Placeholder Marine,2026-11-04,145.60
+INV-2004,Test Kestrel Supplies,2026-11-06,3310.25
+INV-2005,Mock Banksia Retail,2026-11-07,720.00
+INV-2006,Sample Wattle Foods,2026-11-09,1888.88
+INV-2007,Placeholder Marine,2026-11-11,505.50
+INV-2008,Mock Banksia Retail,2026-11-12,99.99

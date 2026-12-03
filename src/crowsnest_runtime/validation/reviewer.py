@@ -63,10 +63,25 @@ class _ReviewContext:
                 ),
                 trusted=True,  # written by the director, not by the agent under review
             ),
+            "review:checks": ContextItem(
+                ref="review:checks",
+                content=json.dumps(
+                    {
+                        "runtime_checks_passed": list(request.checks_passed),
+                        "note": "Files were read by the runtime itself; deterministic checks "
+                        "listed here already passed. Review what they cannot judge.",
+                    }
+                ),
+                trusted=True,  # produced by the runtime, not by the agent under review
+            ),
             "review:candidate": ContextItem(
                 ref="review:candidate",
                 content=json.dumps(
-                    {"deliverables": request.deliverables, "findings": list(request.findings)},
+                    {
+                        "deliverables": request.deliverables,
+                        "files": request.files,
+                        "findings": list(request.findings),
+                    },
                     default=str,
                 ),
                 trusted=False,
@@ -134,7 +149,7 @@ class AgentReviewer:
                 "met and every deliverable is correct; otherwise list each deficiency "
                 "specifically enough to be fixed."
             ),
-            context_refs=("review:task", "review:candidate"),
+            context_refs=("review:task", "review:checks", "review:candidate"),
             deliverables=(
                 Deliverable(
                     name="verdict",

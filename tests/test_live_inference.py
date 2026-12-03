@@ -2,8 +2,10 @@
 
 Opt-in only: set CROWSNEST_LIVE_LLM=1 (needs a reachable OpenAI-compatible
 endpoint and the worker image). Override the endpoint with
-CROWSNEST_LLM_BASE_URL. Nothing about the model's decisions is scripted; the
-figures it reports are checked against values computed here independently.
+CROWSNEST_LLM_BASE_URL. Nothing about the model's decisions is scripted. The
+runtime itself verifies the result (files read by the runtime, the registered
+reference check, an independent reviewer); the figures are also checked here
+against values computed independently.
 """
 
 from __future__ import annotations
@@ -72,21 +74,23 @@ def money(value) -> Decimal:
     return Decimal(str(value).replace(",", "").replace("$", "").strip()).quantize(CENT)
 
 
-def _evaluate_and_sign_off(project: Path) -> None:
+def _evaluate_and_sign_off(project: Path, agent: str) -> None:
     """The governed path to activation (ADR-40): evaluate live, then sign off.
 
-    The evaluation is real (the live model against the shipped suite). The sign-off
-    stands in for the operator running this opt-in acceptance test.
+    The evaluation is real (the live model against the shipped suite, including a
+    full reconciliation of a variant dataset in a real worker, checked by the
+    reference check). The sign-off stands in for the operator running this opt-in
+    acceptance test.
     """
-    report = project / "evals" / "reconciliation-analyst-v1.json"
+    report = project / "evals" / f"{agent}-v1.json"
     code = main(
         [
             "definitions",
             "evaluate",
-            "reconciliation-analyst",
+            agent,
             "1",
             "--suite",
-            str(EXAMPLE / "evals" / "reconciliation-analyst.yaml"),
+            str(EXAMPLE / "evals" / f"{agent}.yaml"),
             "--out",
             str(report),
             "-c",
@@ -97,8 +101,7 @@ def _evaluate_and_sign_off(project: Path) -> None:
     evidence.mkdir(parents=True, exist_ok=True)
     shutil.copy(report, evidence)
     assert code == 0, f"evaluation failed; see {evidence / report.name}"
-    agent = project / "agents" / "reconciliation-analyst.yaml"
-    with agent.open("a") as fh:
+    with (project / "agents" / f"{agent}.yaml").open("a") as fh:
         fh.write(
             "activation: {approved_by: live-test-operator, approved_at: 2026-12-03T00:00:00Z, "
             f"evaluation_report: {report}, note: opt-in live acceptance}}\n"
@@ -112,9 +115,12 @@ def project(tmp_path):
     cfg["results_dir"] = str(tmp_path / "results")
     if os.environ.get("CROWSNEST_LLM_BASE_URL"):
         cfg["models"][0]["base_url"] = os.environ["CROWSNEST_LLM_BASE_URL"]
+    for check in cfg.get("checks", []):
+        check["path"] = str(EXAMPLE / check["path"])  # pinned code stays where it is
     (tmp_path / "runtime.yaml").write_text(yaml.safe_dump(cfg))
     shutil.copytree(EXAMPLE / "agents", tmp_path / "agents")
-    _evaluate_and_sign_off(tmp_path)
+    _evaluate_and_sign_off(tmp_path, "reconciliation-analyst")
+    _evaluate_and_sign_off(tmp_path, "reconciliation-reviewer")
     shared = tmp_path / "workspaces" / "shared" / "revenue-recon-synthetic"
     shared.mkdir(parents=True)
     for name in ("invoices.csv", "payments.csv"):
@@ -155,16 +161,21 @@ def test_autonomous_reconciliation(project, capsys):
     assert responded and all(p["usage"]["source"] == "provider" for p in responded)
     assert all(p["provider_model"] == "Qwen/Qwen3-8B" for p in responded)
 
-    # The figures match an independent calculation.
+    # Validation ran every stage: files read by the runtime, the reference check,
+    # and the independent reviewer (ADR-43).
+    final = result["validation_evidence"][-1]
+    assert final["passed"] and final["stages"][:3] == ["deliverables", "files", "checks"]
+    assert [(c["id"], c["passed"]) for c in final["checks"]] == [("reconciliation.reference", True)]
+    assert final["reviewer"] == "reconciliation-reviewer@v1"
+    manifest = {a["name"]: a for a in result["artifacts"]}
+    assert set(manifest) == {"reconciliation_summary", "report_path"}
+
+    # The figures match a third, independent calculation done here. The summary is
+    # the content of the file the agent's code wrote, as the runtime read it.
     expected = expected_reconciliation(EXAMPLE / "data")
     summary = result["deliverables"]["reconciliation_summary"]
     task_dir = project / "workspaces" / "tasks" / task_id
-    if isinstance(summary, str) and summary.startswith("/out/"):
-        # The agent saved the object as a retained output and returned its path.
-        retained = next(task_dir.rglob(summary.removeprefix("/out/")))
-        summary = json.loads(retained.read_text())
-    elif isinstance(summary, str):
-        summary = json.loads(summary)
+    assert isinstance(summary, dict)
     for key in ("total_invoiced", "total_received", "net_difference"):
         assert money(summary[key]) == expected[key].quantize(CENT), key
     reported = {}
@@ -177,8 +188,11 @@ def test_autonomous_reconciliation(project, capsys):
     # The report survived the worker; the worker did not.
     released = next(e for e in events if e["event_type"] == "environment.released")
     assert "reconciliation_report.md" in released["payload"]["retained_outputs"]
-    report = next(task_dir.rglob("reconciliation_report.md"))
-    assert report.read_text().strip()
+    import hashlib
+
+    copy_ = project / "workspaces" / manifest["report_path"]["retained"]
+    assert hashlib.sha256(copy_.read_bytes()).hexdigest() == manifest["report_path"]["sha256"]
+    assert next(task_dir.rglob("reconciliation_report.md")).read_text().strip()
     left = subprocess.run(
         ["docker", "ps", "-aq", "--filter", f"label=io.crowsnest.runtime.task_id={task_id}"],
         capture_output=True,

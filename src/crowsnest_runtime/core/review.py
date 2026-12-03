@@ -21,6 +21,10 @@ class ReviewRequest:
     deliverables: dict[str, Any]
     findings: tuple[str, ...]
     correction_cycle: int
+    # Text of file deliverables as the runtime read them (ADR-43), and the checks
+    # the candidate already passed. Both are evidence, not instructions.
+    files: dict[str, str] = field(default_factory=dict)
+    checks_passed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

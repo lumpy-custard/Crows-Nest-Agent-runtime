@@ -13,6 +13,13 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 4.1 status (result integrity)
+Implemented (ADR-43) after the Phase 4 acceptance run found that results were checked for shape, not truth (findings P4-01 to P4-04, work packages VAL-01 to VAL-10).
+- **File deliverables** are read, checked, hashed and kept by the runtime. A structured deliverable is the file's content.
+- **Checks** are operator-registered and digest-pinned, and run isolated. They can be required per risk class and per agent.
+- **Evidence and evaluations:** validation evidence is kept per correction cycle, and evaluation cases can run in real workers.
+- **Regression tests:** `tests/test_result_integrity.py` reproduces every observed failure. The reference reconciliation check is in `examples/live-reconciliation/checks/`.
+
 ### Phase 6 status
 Implemented (ADR-42). The exit gate is a human review: [PILOT-READINESS.md](PILOT-READINESS.md) collects the evidence and the decisions for the platform owner.
 - **Observability:** `/metrics`, `status`, JSON logs and an alert table in [RUNBOOK.md](RUNBOOK.md).

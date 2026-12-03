@@ -217,6 +217,70 @@ class TaskEnvironment(Protocol):
     def close(self) -> None: ...
 
 
+class FileRejected(Exception):
+    """A file deliverable failed a runtime check (missing, unsafe, too large...).
+
+    This is a deficiency of the candidate result, so the agent may correct it.
+    """
+
+
+class CheckUnavailable(Exception):
+    """A registered check could not run or produced no usable verdict.
+
+    Not the agent's fault and not correctable: validation fails closed.
+    """
+
+
+class CapturedFile(_Port):
+    """A runtime-owned copy of a file the agent wrote, taken for validation (ADR-43)."""
+
+    path: str  # as the agent named it, normalised: /out/...
+    retained: str  # the copy, relative to the execution workspace root
+    check_path: str  # where checks see the copy: /evidence/<name>/<file>
+    sha256: str
+    size: int
+    content: bytes
+
+
+class CheckRun(_Port):
+    """One run of a registered check in a fresh isolated worker (ADR-43)."""
+
+    check_id: str
+    version: int
+    image: str | None = None
+    code_dir: str  # host directory, mounted read-only at /check
+    command: tuple[str, ...]
+    stdin: str
+    cycle: int
+    timeout_s: float = 60
+    max_output: int = 200_000
+
+
+class CheckRunResult(_Port):
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+
+
+@runtime_checkable
+class ValidationEnvironment(Protocol):
+    """Optional environment capabilities used by result validation (ADR-43).
+
+    Files are read by the runtime, never taken on the model's word. Checks see
+    only the captured copies (read-only at ``/evidence``), the task's shared
+    workspaces (read-only at ``/shared``) and their own code (``/check``).
+    """
+
+    def capture(self, name: str, path: str, *, max_bytes: int, cycle: int) -> CapturedFile:
+        """Copy an output file aside for validation; raises :class:`FileRejected`."""
+        ...
+
+    def run_check(self, run: CheckRun) -> CheckRunResult:
+        """Run a check; raises :class:`CheckUnavailable` if it cannot run."""
+        ...
+
+
 @runtime_checkable
 class EnvironmentProvider(Protocol):
     """Provisions an isolated environment for one task attempt (ADR-16, ADR-17)."""

@@ -113,8 +113,13 @@ Containers are disposable; reconstruct from pinned image, durable checkpoints an
 - Crows Nest service capabilities (such as Librarian retrieval, or memory proposals staged in Librarian) are gated tools. Each call is Broker-authorised and invoked in the task's trace.
 - Credentials come from Vault-rendered files or the environment. mTLS identity comes from configured certificate files.
 
-## Validation and approvals (ADR-39)
-- Results pass deterministic checks (presence and an optional output schema), then independent review when the risk class asks for it. The reviewer is a validator-role agent run as a separate child task. It has no tools, sees the candidate as untrusted data, and answers in a strict verdict schema. If review is unavailable, the task fails.
+## Validation and approvals (ADR-39, ADR-43)
+- **Results are verified by the runtime, never taken on the model's word.** Each candidate passes, in order:
+  1. Deliverable checks: presence, nothing undeclared, schemas.
+  2. File checks. The runtime opens `artifact` and `structured` deliverables itself: no links, only inside `/out`, regular files only, within size, format-checked. It hashes each file and copies it out of the worker's reach. A structured deliverable is the file's content.
+  3. Registered checks: operator code pinned by digest. Each runs in a fresh worker with no network, seeing only the evidence copies, the task's shared data and its own code.
+- **Required checks.** Risk classes and per-agent rules can require checks and review; tasks cannot remove them. A check that cannot give a verdict fails validation closed. Every pass is kept as validation evidence.
+- **Independent review.** After those checks, independent review runs when the risk class asks for it. The reviewer is a validator-role agent run as a separate child task. It has no tools, sees the candidate as untrusted data, and answers in a strict verdict schema. If review is unavailable, the task fails.
 - Deficiencies drive bounded correction cycles.
 - Risk classes (operator config) set an approval threshold and whether review is required. A call at or above the effective threshold pauses the task until a person approves or denies those exact arguments. Approved calls are re-authorised and run without asking the model again.
 

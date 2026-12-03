@@ -52,6 +52,20 @@ class RiskClass:
     approval_at: SideEffectLevel | None = None
     # Results must pass the independent validator.
     independent_review: bool = False
+    # Registered checks every result of this class must pass (ADR-43).
+    checks: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgentValidationRule:
+    """Validation an operator requires for every task run by one agent (ADR-43).
+
+    Keyed by agent name in operator configuration, so a director cannot avoid it
+    by choosing a lower risk class.
+    """
+
+    checks: tuple[str, ...] = ()
+    independent_review: bool = False
 
 
 DEFAULT_RISK_CLASSES: dict[str, RiskClass] = {
@@ -70,9 +84,13 @@ class GlobalPolicy:
     # Deployment-wide approval threshold (None: only risk classes and tasks add approvals).
     approval_at: SideEffectLevel | None = SideEffectLevel.EXECUTE
     risk_classes: tuple[tuple[str, RiskClass], ...] = tuple(DEFAULT_RISK_CLASSES.items())
+    agent_rules: tuple[tuple[str, AgentValidationRule], ...] = ()
 
     def risk_class(self, name: str) -> RiskClass | None:
         return dict(self.risk_classes).get(name)
+
+    def agent_rule(self, name: str) -> AgentValidationRule:
+        return dict(self.agent_rules).get(name, AgentValidationRule())
 
 
 @dataclass(frozen=True)
@@ -85,6 +103,8 @@ class EffectiveScope:
     # Lowest side-effect level that needs human approval; None means never.
     approval_at: SideEffectLevel | None
     independent_review: bool = False
+    # Check ids policy requires (risk class and agent rule), beyond the task's own.
+    required_checks: frozenset[str] = frozenset()
 
     @classmethod
     def for_task(
@@ -116,8 +136,12 @@ class EffectiveScope:
             ),
             approval_at=min(thresholds) if thresholds else None,
             independent_review=(
-                contract.validation_policy.independent_review or risk.independent_review
+                contract.validation_policy.independent_review
+                or risk.independent_review
+                or top.agent_rule(definition.name).independent_review
             ),
+            required_checks=frozenset(risk.checks)
+            | frozenset(top.agent_rule(definition.name).checks),
         )
 
     def needs_approval(self, level: SideEffectLevel) -> bool:

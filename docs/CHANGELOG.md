@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results
+### Added
+- **File deliverables.** `kind: artifact` (with `media_type`) and `kind: structured`. The runtime reads the file itself, rejects links, paths outside `/out`, non-regular, empty, oversized, non-UTF-8 and invalid JSON/CSV files, applies the schema to the content, and keeps an integrity-hashed copy. `Result.artifacts` is the manifest.
+- **Canonical structured results.** A structured deliverable is the content of the JSON file the agent's code wrote.
+- **Registered checks.** Configured under `checks:` and pinned by SHA-256 of their code directory (`crowsnest-runtime checks list|digest`). They run in a fresh, network-less, read-only worker over JSON protocol v1, and fail closed.
+- **Mandatory validation by policy.** `checks` on risk classes, and `validation.agents.<agent>` with `checks` and `independent_review`.
+- **Validation evidence.** `Result.validation_evidence` and evidence in `validation.*` events, kept across correction cycles and checkpoints. The artifact manifest goes in `task.completed`.
+- **Evaluation environment cases.** `environment.shared` runs a case in a real worker on fixture data, under the full pipeline. Fixture contents count towards the suite digest. Reports record validation cycles, deficiencies and checks passed.
+- **Reconciliation example.** A reference reconciliation check, a variant evaluation dataset, a reviewer definition and suite, and the financial risk class.
+- **Regression tests.** `tests/test_result_integrity.py` covers every Phase 4 acceptance failure. Docker tests cover check isolation.
+- ADR-43.
+### Changed
+- The live reconciliation task returns its summary and report as verified files, under the `financial` risk class.
+- The independent reviewer receives canonical deliverables, the text of artifacts and the checks already passed.
+- Evaluations apply operator policy except model review. Mock-only cases also skip policy-required checks.
+- `deterministic_checks: false` never disables structural checks (it never did; now documented).
+### Schema
+- No database migrations. Result, checkpoint and evaluation report models gain optional fields.
+
 ## [0.7.0] — 2026-12-03 — Phase 6: pilot hardening
 ### Added
 - **Observability.** `/metrics` (Prometheus text) on the intake listener: task states, queue age, expired leases, pending approvals and questions, uncertain actions, Backbone publish lag and refusals, deliveries, and attempt counters and durations. Also `status [--json]` (exits 1 when attention is needed) and `serve --log-format json`.

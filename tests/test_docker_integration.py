@@ -150,3 +150,131 @@ def test_stale_worker_of_same_task_is_reaped(tmp_path):
     assert len(workers()) == 1
     fresh.close()
     assert workers() == []
+
+
+# --- registered checks run isolated (ADR-43) ------------------------------------------
+
+PROBE = r"""
+import json, os, socket, sys
+req = json.load(sys.stdin)
+seen = {}
+try:
+    socket.create_connection(("1.1.1.1", 53), timeout=2)
+    seen["network"] = "reachable"
+except OSError:
+    seen["network"] = "none"
+for path in ("/evidence/probe.txt", "/check/x", "/shared/ref/x"):
+    try:
+        open(path, "w").write("x")
+        seen[path] = "writable"
+    except OSError:
+        seen[path] = "read-only"
+seen["out"] = os.listdir("/out") if os.path.isdir("/out") else None
+seen["workspace_files"] = os.listdir("/workspace") if os.path.isdir("/workspace") else None
+seen["shared"] = open("/shared/ref/input.txt").read()
+seen["evidence"] = open(req["deliverables"]["report"]["file"]).read()
+seen["uid"] = os.getuid()
+print(json.dumps({"passed": True, "findings": [json.dumps(seen)]}))
+"""
+
+
+def test_checks_run_isolated_and_see_only_evidence(env, tmp_path):
+    from crowsnest_runtime.core.ports import CheckRun
+
+    sh(env, "printf 'agent report' > /out/report.md && echo secret > /workspace/scratch.txt")
+    captured = env.capture("report", "/out/report.md", max_bytes=1000, cycle=0)
+    assert captured.content == b"agent report"
+    code = tmp_path / "probe"
+    code.mkdir()
+    (code / "check.py").write_text(PROBE)
+    payload = {"deliverables": {"report": {"file": captured.check_path}}}
+    import json
+
+    res = env.run_check(
+        CheckRun(
+            check_id="probe",
+            version=1,
+            code_dir=str(code),
+            command=("python3", "/check/check.py"),
+            stdin=json.dumps(payload),
+            cycle=0,
+            timeout_s=30,
+        )
+    )
+    assert res.exit_code == 0, res.stderr
+    seen = json.loads(json.loads(res.stdout)["findings"][0])
+    assert seen["network"] == "none"
+    assert set(seen[p] for p in ("/evidence/probe.txt", "/check/x", "/shared/ref/x")) == {
+        "read-only"
+    }
+    assert seen["out"] in (None, [])  # the agent's live outputs are not visible
+    assert seen["workspace_files"] in (None, [])  # nor its scratch space
+    assert seen["shared"] == "reference" and seen["evidence"] == "agent report"
+    assert seen["uid"] != 0
+    # The check worker is gone afterwards; only the agent's worker remains.
+    out = subprocess.run(
+        ["docker", "ps", "-a", "--filter", "label=io.crowsnest.runtime.role=check", "-q"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == ""
+
+
+def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
+    from pathlib import Path
+
+    from crowsnest_runtime.validation.checks import CheckSpec, directory_digest, run_check
+
+    root = Path(__file__).resolve().parents[1] / "examples" / "live-reconciliation"
+    wm = WorkspaceManager(tmp_path / "ws")
+    shared = wm.root / "shared" / "recon"
+    shared.mkdir()
+    for name in ("invoices.csv", "payments.csv"):
+        shutil.copy(root / "data" / name, shared / name)
+    code = tmp_path / "check"
+    shutil.copytree(root / "checks" / "reconciliation", code)
+    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE)
+    e = provider.provision(
+        EnvironmentRequest(
+            task_id=f"t-{uuid.uuid4().hex[:8]}",
+            attempt_id=uuid.uuid4().hex,
+            shared_workspaces=(("recon", "read"),),
+        )
+    )
+    try:
+        spec = CheckSpec(
+            id="reconciliation.reference",
+            version=1,
+            digest=directory_digest(code),
+            code_dir=code,
+            command=("python3", "/check/check.py"),
+        )
+        invented = {
+            "total_invoiced": 19348.09,
+            "total_received": 17273.35,
+            "net_difference": -2074.74,
+            "discrepancies": [
+                {
+                    "invoice_id": f"INV10{i}",
+                    "type": "underpaid",
+                    "invoiced_amount": 100,
+                    "received_amount": 150,
+                    "difference": 50,
+                }
+                for i in range(1, 7)
+            ],
+        }
+        passed, findings = run_check(
+            e,
+            spec,
+            task_id="t",
+            params={"invoices": "recon/invoices.csv", "payments": "recon/payments.csv"},
+            deliverables={"reconciliation_summary": {"kind": "structured", "value": invented}},
+            shared=["recon"],
+            cycle=0,
+        )
+        assert not passed
+        assert any("sum to 300" in f for f in findings)
+    finally:
+        e.close()

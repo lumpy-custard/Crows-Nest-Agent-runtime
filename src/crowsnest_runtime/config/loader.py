@@ -55,6 +55,8 @@ ApprovalLevel = Annotated[SideEffect | None, BeforeValidator(_none_or_level)]
 class RiskClassConfig(_Strict):
     approval_at: ApprovalLevel = None
     independent_review: bool = False
+    # Registered checks every result of this class must pass (ADR-43).
+    checks: tuple[str, ...] = ()
 
 
 class PolicyConfig(_Strict):
@@ -83,15 +85,30 @@ class PolicyConfig(_Strict):
             raise ValueError(f"invalid risk class name(s) {bad}")
         return v
 
-    def to_global_policy(self) -> GlobalPolicy:
+    def to_global_policy(self, agent_rules: dict[str, Any] | None = None) -> GlobalPolicy:
+        from ..policy.gate import AgentValidationRule
+
         return GlobalPolicy(
+            agent_rules=tuple(
+                (
+                    name,
+                    AgentValidationRule(
+                        checks=tuple(rule.checks), independent_review=rule.independent_review
+                    ),
+                )
+                for name, rule in sorted((agent_rules or {}).items())
+            ),
             max_side_effect=self.max_side_effect,
             denied_tools=self.denied_tools,
             approval_at=self.approval_at,
             risk_classes=tuple(
                 (
                     name,
-                    RiskClass(approval_at=rc.approval_at, independent_review=rc.independent_review),
+                    RiskClass(
+                        approval_at=rc.approval_at,
+                        independent_review=rc.independent_review,
+                        checks=tuple(rc.checks),
+                    ),
                 )
                 for name, rc in sorted(self.risk_classes.items())
             ),
@@ -182,9 +199,35 @@ class ValidatorRef(_Strict):
     version: int = Field(ge=1)
 
 
+class AgentValidationConfig(_Strict):
+    """Validation required for every task an agent runs, whatever its risk class."""
+
+    checks: tuple[str, ...] = ()
+    independent_review: bool = False
+
+
 class ValidationConfig(_Strict):
     # The independent reviewer used when a task or its risk class requires review.
     validator: ValidatorRef | None = None
+    # Agent name -> validation required for all of its tasks (ADR-43).
+    agents: dict[str, AgentValidationConfig] = Field(default_factory=dict)
+
+
+class CheckConfig(_Strict):
+    """A registered deterministic validator (ADR-43). Its code is pinned by digest:
+    ``crowsnest-runtime checks digest <path>`` prints the value for ``sha256``.
+    """
+
+    id: str = Field(pattern=r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$", max_length=120)
+    version: int = Field(ge=1)
+    description: str = ""
+    # Directory with the check's code, relative to this file; mounted read-only.
+    path: str
+    # Run inside the worker image (or ``image``) with the code at /check.
+    command: tuple[str, ...] = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    image: str | None = None
+    timeout_seconds: int = Field(default=60, ge=1, le=1_800)
 
 
 class ExecutionConfig(_Strict):
@@ -251,6 +294,25 @@ class RuntimeConfig(_Strict):
     validation: ValidationConfig = ValidationConfig()
     integration: IntegrationConfig = IntegrationConfig()
     retention: RetentionConfig = RetentionConfig()
+    # Registered deterministic validators (ADR-43).
+    checks: list[CheckConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_references(self) -> RuntimeConfig:
+        ids = [c.id for c in self.checks]
+        dupes = sorted({i for i in ids if ids.count(i) > 1})
+        if dupes:
+            raise ValueError(f"check ids must be unique: {dupes}")
+        known = set(ids)
+        refs = [
+            (f"policy.risk_classes.{n}", rc.checks) for n, rc in self.policy.risk_classes.items()
+        ]
+        refs += [(f"validation.agents.{n}", a.checks) for n, a in self.validation.agents.items()]
+        for where, names in refs:
+            missing = sorted(set(names) - known)
+            if missing:
+                raise ValueError(f"{where} requires unregistered check(s) {missing}")
+        return self
 
     @field_validator("models")
     @classmethod
@@ -416,12 +478,16 @@ class LoadedConfig(BaseModel):
     registry: Any
     agents: list[AgentFile]
     global_policy: GlobalPolicy
+    checks: Any = None  # CheckRegistry
 
     def resolve(self, relative: str) -> Path:
         return (self.base_dir / relative).resolve()
 
-    def build_environment(self):
-        """Return a configured environment provider, or ``None`` without a backend."""
+    def build_environment(self, workspace_root: Path | None = None):
+        """Return a configured environment provider, or ``None`` without a backend.
+
+        ``workspace_root`` overrides the configured root (evaluation runs use their own).
+        """
         from ..execution.docker import DockerBackend
         from ..execution.environment import ContainerEnvironmentProvider
         from ..execution.workspace import WorkspaceManager
@@ -431,7 +497,7 @@ class LoadedConfig(BaseModel):
             return None
         return ContainerEnvironmentProvider(
             DockerBackend(),
-            WorkspaceManager(self.resolve(ex.workspace_root)),
+            WorkspaceManager(workspace_root or self.resolve(ex.workspace_root)),
             image=ex.image,
             limits=ex.limits,
             user=ex.user,
@@ -486,6 +552,7 @@ class LoadedConfig(BaseModel):
             events=events,
             global_policy=self.global_policy,
             validator=self.build_validator(models, events),
+            checks=self.checks,
         )
 
     def build_integration_tools(self, broker=None, *, store=None) -> list[Any]:
@@ -610,6 +677,31 @@ def load_config(runtime_yaml: str | Path) -> LoadedConfig:
         base_dir=base,
         registry=registry,
         agents=agents,
-        global_policy=runtime.policy.to_global_policy(),
+        global_policy=runtime.policy.to_global_policy(runtime.validation.agents),
+        checks=_load_checks(runtime, base),
     )
     return cfg
+
+
+def _load_checks(runtime: RuntimeConfig, base: Path):
+    from ..core.ports import CheckUnavailable
+    from ..validation.checks import CheckRegistry, CheckRegistryError, CheckSpec
+
+    registry = CheckRegistry()
+    for c in runtime.checks:
+        try:
+            registry.add(
+                CheckSpec(
+                    id=c.id,
+                    version=c.version,
+                    digest=c.sha256,
+                    code_dir=(base / c.path).resolve(),
+                    command=tuple(c.command),
+                    description=c.description,
+                    image=c.image,
+                    timeout_s=c.timeout_seconds,
+                )
+            )
+        except (CheckRegistryError, CheckUnavailable, OSError) as exc:
+            raise ConfigError(f"checks.{c.id}: {exc}") from None
+    return registry
