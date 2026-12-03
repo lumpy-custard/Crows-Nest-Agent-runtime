@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.0] — Unreleased — Phase 4: validation and governance
+### Added
+- Independent review: `Validator` port and `AgentReviewer`, which runs a validator-role definition as an isolated child task with no tools and a strict verdict schema. Review failures fail closed (`validation_unavailable`, `validator_unavailable`).
+- Review deficiencies feed bounded correction cycles, sent as untrusted data.
+- `output_schema` on deliverables: a strict JSON Schema subset, checked deterministically.
+- Risk classes (`policy.risk_classes`) and a global `policy.approval_at`. Calls at or above the effective threshold pause for human approval of their exact arguments. Commands: `approvals`, `approve`, `deny`.
+- Evaluation suites (YAML, mock tools, a mandatory security case), `run_suite` and digest-bound `EvaluationReport`s.
+- Durable definition registry (`registry.source: store`): propose → evaluate → approve → activate, plus reject, retire and history. `definitions` CLI group.
+- `registry.propose_definition` tool: agents can propose drafts, never activate them.
+- `validation.validator` setting; `validate` checks it.
+- ADR-39, ADR-40.
+### Changed
+- File-mode activation blocks need `evaluation_report` (a passing report for exactly that definition) instead of `evaluation_evidence`.
+- Shipped example agents are now drafts until evaluated and signed off.
+- Approval is no longer a blanket denial: EXECUTE calls now pause for approval by default.
+- Only people may resolve uncertain actions (a note is required).
+- Event redaction also covers session ids, cookies and private keys, without hiding words like "passed".
+
 ## [0.4.0] — Unreleased — Phase 3: durable execution and scheduling
 ### Added
 - `Journal` port in the core loop: intent before every tool call, outcome after, checkpoints at step boundaries, director controls read between steps.

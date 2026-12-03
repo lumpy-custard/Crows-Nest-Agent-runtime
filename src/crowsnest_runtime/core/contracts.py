@@ -25,6 +25,8 @@ from pydantic import (
     model_validator,
 )
 
+from .schema import check_schema
+
 TASK_SCHEMA_VERSION = 1
 RESULT_SCHEMA_VERSION = 1
 EVENT_SCHEMA_VERSION = 1
@@ -108,7 +110,10 @@ class Limits(_Contract):
 
 
 class RiskPolicy(_Contract):
-    """Placeholder for the risk taxonomy that is still an open decision."""
+    """Task risk (ADR-08). The class must be one the operator configured; its rules
+    (approval threshold, mandatory independent review) are applied by the runtime.
+    ``requires_human_approval`` additionally requires approval for anything above READ.
+    """
 
     risk_class: str = Field(default="low", pattern=r"^[a-z][a-z0-9_-]*$")
     requires_human_approval: bool = False
@@ -128,6 +133,15 @@ class Deliverable(_Contract):
     name: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_.-]+$")
     description: str = Field(default="", max_length=2_000)
     required: bool = True
+    # Optional JSON Schema subset checked deterministically before any review.
+    output_schema: dict[str, Any] | None = None
+
+    @field_validator("output_schema")
+    @classmethod
+    def _supported_schema(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        if v is not None:
+            check_schema(v)  # SchemaError is a ValueError: the contract is rejected
+        return v
 
 
 class TaskContract(_Contract):
@@ -211,6 +225,8 @@ class FailureReport(_Contract):
     completed_effects: tuple[str, ...] = ()
     uncertain_effects: tuple[str, ...] = ()
     resumable: bool = False
+    # Actions waiting for a human decision, as "tool#sequence" (ADR-39).
+    pending_approvals: tuple[str, ...] = ()
 
 
 class MemoryProposal(_Contract):
@@ -254,6 +270,9 @@ class ActionOutcome(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     UNKNOWN = "unknown"
+    # Risk-gated actions (ADR-39): recorded with exact arguments, decided by a person.
+    AWAITING_APPROVAL = "awaiting_approval"
+    APPROVED = "approved"
 
 
 class ActionRecord(_Contract):

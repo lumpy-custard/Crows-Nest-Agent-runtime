@@ -160,6 +160,12 @@ class ExecutionService:
     def reprioritise(self, task_id: UUID, priority: Priority) -> TaskRecord:
         return self.store.set_priority(task_id, priority)
 
+    def approve(self, task_id: UUID, sequence: int, *, by: str, note: str) -> StoredAction:
+        return self.store.decide_approval(task_id, sequence, True, decided_by=by, note=note)
+
+    def deny(self, task_id: UUID, sequence: int, *, by: str, note: str) -> StoredAction:
+        return self.store.decide_approval(task_id, sequence, False, decided_by=by, note=note)
+
     def resolve(
         self,
         task_id: UUID,

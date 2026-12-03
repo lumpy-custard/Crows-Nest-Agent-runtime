@@ -72,6 +72,39 @@ def money(value) -> Decimal:
     return Decimal(str(value).replace(",", "").replace("$", "").strip()).quantize(CENT)
 
 
+def _evaluate_and_sign_off(project: Path) -> None:
+    """The governed path to activation (ADR-40): evaluate live, then sign off.
+
+    The evaluation is real (the live model against the shipped suite). The sign-off
+    stands in for the operator running this opt-in acceptance test.
+    """
+    report = project / "evals" / "reconciliation-analyst-v1.json"
+    code = main(
+        [
+            "definitions",
+            "evaluate",
+            "reconciliation-analyst",
+            "1",
+            "--suite",
+            str(EXAMPLE / "evals" / "reconciliation-analyst.yaml"),
+            "--out",
+            str(report),
+            "-c",
+            str(project / "runtime.yaml"),
+        ]
+    )
+    evidence = ROOT / "var" / "live" / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    shutil.copy(report, evidence)
+    assert code == 0, f"evaluation failed; see {evidence / report.name}"
+    agent = project / "agents" / "reconciliation-analyst.yaml"
+    with agent.open("a") as fh:
+        fh.write(
+            "activation: {approved_by: live-test-operator, approved_at: 2026-12-03T00:00:00Z, "
+            f"evaluation_report: {report}, note: opt-in live acceptance}}\n"
+        )
+
+
 @pytest.fixture
 def project(tmp_path):
     cfg = yaml.safe_load((EXAMPLE / "runtime.yaml").read_text())
@@ -81,6 +114,7 @@ def project(tmp_path):
         cfg["models"][0]["base_url"] = os.environ["CROWSNEST_LLM_BASE_URL"]
     (tmp_path / "runtime.yaml").write_text(yaml.safe_dump(cfg))
     shutil.copytree(EXAMPLE / "agents", tmp_path / "agents")
+    _evaluate_and_sign_off(tmp_path)
     shared = tmp_path / "workspaces" / "shared" / "revenue-recon-synthetic"
     shared.mkdir(parents=True)
     for name in ("invoices.csv", "payments.csv"):

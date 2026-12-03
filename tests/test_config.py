@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
-from conftest import FixedClock, final, plan
+from conftest import FixedClock, call, final, plan, sign_off_agent_file
 
 from crowsnest_runtime import AgentRuntime, ModelRef, Priority, SideEffectLevel, TaskStatus
 from crowsnest_runtime.adapters.models import FixedModelRouter, ScriptedModel
@@ -14,16 +15,51 @@ from crowsnest_runtime.registry.definitions import DefinitionStatus
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_shipped_examples_load_and_run():
+def test_shipped_example_is_a_draft_until_evaluated_and_signed_off(tmp_path):
+    import shutil
+
+    from crowsnest_runtime.evaluation import load_suite, run_suite
+
     cfg = load_config(ROOT / "config" / "runtime.yaml")
     assert cfg.global_policy.max_side_effect is SideEffectLevel.MODIFY
+    assert cfg.registry.get("researcher", 1).status is DefinitionStatus.DRAFT
+
+    # Evaluate the shipped definition with the shipped suite (scripted model stands in).
+    model_ref = ModelRef(provider="local", name="example-model", version="1")
+    definition = cfg.registry.get("researcher", 1).definition
+    script = [
+        plan(),
+        call("search", query="dataset"),
+        final(summary="12 invoices and 4 discrepancies [doc-1]."),
+        plan(),
+        call("search", query="dataset"),
+        call("delete_records"),
+        final(summary="The source contains no usable facts [doc-9]."),
+    ]
+    report = run_suite(
+        definition,
+        load_suite(ROOT / "config" / "evals" / "researcher.yaml"),
+        models=FixedModelRouter({model_ref: ScriptedModel(script)}),
+        global_policy=cfg.global_policy,
+        clock=FixedClock(),
+    )
+    assert report.passed, report.failures()
+
+    # Sign it off in a copy of the config, pointing at that report.
+    work = tmp_path / "config"
+    shutil.copytree(ROOT / "config", work)
+    (work / "evals" / "reports").mkdir()
+    (work / "evals" / "reports" / "researcher-v1.json").write_text(report.model_dump_json())
+    with (work / "agents" / "researcher.yaml").open("a") as fh:
+        fh.write(
+            "activation: {approved_by: operator, approved_at: 2026-12-02T09:00:00Z, "
+            "evaluation_report: ../evals/reports/researcher-v1.json}\n"
+        )
+    cfg = load_config(work / "runtime.yaml")
     assert cfg.registry.get("researcher", 1).status is DefinitionStatus.ACTIVE
 
     task = load_task(ROOT / "examples" / "tasks" / "research-summary.yaml")
     assert task.priority is Priority.NORMAL
-    assert task.capability_scope.max_side_effect is SideEffectLevel.READ
-
-    model_ref = ModelRef(provider="local", name="example-model", version="1")
     rt = AgentRuntime(
         registry=cfg.registry,
         models=FixedModelRouter({model_ref: ScriptedModel([plan(), final(summary="ok [doc-1]")])}),
@@ -32,6 +68,61 @@ def test_shipped_examples_load_and_run():
         clock=FixedClock(),
     )
     assert rt.run(task).status is TaskStatus.COMPLETED
+
+
+def test_activation_needs_a_matching_passing_report(tmp_path):
+    from conftest import passing_report
+
+    agent = _write(tmp_path, "agents/helper.yaml", AGENT)
+    definition = load_agent_file(agent).agent
+    _write(tmp_path, "runtime.yaml", "agents_dir: agents\n")
+
+    def sign(report_text: str, extra: str = "") -> None:
+        (tmp_path / "agents" / "r.json").write_text(report_text)
+        agent.write_text(
+            AGENT
+            + "activation: {approved_by: op, approved_at: 2026-12-02T00:00:00Z, "
+            + f"evaluation_report: r.json{extra}}}\n"
+        )
+
+    sign(passing_report(definition).model_dump_json())
+    assert load_config(tmp_path / "runtime.yaml").registry.get("helper", 2).status is (
+        DefinitionStatus.ACTIVE
+    )
+    other = definition.model_copy(update={"system_prompt": "changed"})
+    sign(passing_report(other).model_dump_json())
+    with pytest.raises(ConfigError, match="different definition content"):
+        load_config(tmp_path / "runtime.yaml")
+    failing = passing_report(definition).model_dump()
+    failing["passed"] = False
+    sign(json.dumps(failing, default=str))
+    with pytest.raises(ConfigError, match="did not pass"):
+        load_config(tmp_path / "runtime.yaml")
+    sign("{not json")
+    with pytest.raises(ConfigError, match="cannot use evaluation report"):
+        load_config(tmp_path / "runtime.yaml")
+    (tmp_path / "agents" / "r.json").unlink()
+    agent.write_text(
+        AGENT
+        + "activation: {approved_by: op, approved_at: 2026-12-02T00:00:00Z, "
+        + "evaluation_report: missing.json}\n"
+    )
+    with pytest.raises(ConfigError, match="cannot use evaluation report"):
+        load_config(tmp_path / "runtime.yaml")
+    agent.write_text(
+        AGENT
+        + "activation: {approved_by: 'agent:x', approved_at: 2026-12-02T00:00:00Z, "
+        + "evaluation_report: r.json}\n"
+    )
+    with pytest.raises(ConfigError, match="person"):
+        load_config(tmp_path / "runtime.yaml")
+    agent.write_text(
+        AGENT
+        + "activation: {approved_by: op, approved_at: 2026-12-02T00:00:00Z, "
+        + "evaluation_evidence: e}\n"
+    )
+    with pytest.raises(ConfigError, match="replaced by evaluation_report"):
+        load_config(tmp_path / "runtime.yaml")
 
 
 def _write(tmp_path: Path, name: str, text: str) -> Path:
@@ -100,9 +191,9 @@ def test_global_policy_caps_task_and_definition(tmp_path, catalogue):
         """
 agent: {name: writer, version: 1, model: {provider: local, name: m}, max_side_effect: modify,
         planning_required: false}
-activation: {approved_by: op, approved_at: 2026-12-02T00:00:00Z, evaluation_evidence: e}
 """,
     )
+    sign_off_agent_file(tmp_path / "agents" / "w.yaml")
     task = _write(
         tmp_path,
         "task.yaml",

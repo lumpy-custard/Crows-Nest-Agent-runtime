@@ -14,7 +14,7 @@ The design package leaves language, packaging and configuration format open. Oth
 - Files: `config/runtime.yaml` (mandatory global policy), `config/agents/*.yaml` (one versioned definition per file, with an optional human `activation` record), and task contract files for local runs and evaluations.
 
 ## Consequences
-Configuration is reviewable in pull requests and diffable. Typos fail loudly instead of being ignored. The YAML `activation` record is an interim form of human approval until the Phase 4 approval and evaluation workflow exists; it must not be writable by agents. Durable store, queue and container backend remain open.
+Configuration is reviewable in pull requests and diffable. Typos fail loudly instead of being ignored. The YAML `activation` record is an interim form of human approval until the Phase 4 approval and evaluation workflow exists; it must not be writable by agents. (Superseded for activation by ADR-40: the record must now point to a passing, digest-bound evaluation report.) Durable store, queue and container backend remain open.
 
 ## Verification
 `tests/test_config.py` (loading, strictness, unsafe-tag refusal, policy narrowing) and `tests/test_units.py::test_core_has_no_infrastructure_imports`.

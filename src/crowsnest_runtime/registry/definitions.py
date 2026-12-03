@@ -11,6 +11,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -29,6 +30,7 @@ class DefinitionStatus(StrEnum):
     APPROVED = "approved"
     ACTIVE = "active"
     RETIRED = "retired"
+    REJECTED = "rejected"
 
 
 class AgentDefinition(BaseModel):
@@ -83,6 +85,13 @@ class RegistryError(Exception):
 
 class DefinitionUnavailable(RegistryError):
     """Raised when a task names a definition that is missing or not active."""
+
+
+@runtime_checkable
+class DefinitionSource(Protocol):
+    """What the loop needs from a registry: active definitions only (fail closed)."""
+
+    def resolve_active(self, name: str, version: int) -> AgentDefinition: ...
 
 
 class InMemoryRegistry:

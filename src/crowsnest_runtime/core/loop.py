@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from ..policy.gate import EffectiveScope, GlobalPolicy, PolicyGate
-from ..registry.definitions import AgentDefinition, DefinitionUnavailable, InMemoryRegistry
+from ..policy.gate import EffectiveScope, GlobalPolicy, PolicyGate, UnknownRiskClass
+from ..registry.definitions import AgentDefinition, DefinitionSource, DefinitionUnavailable
 from ..validation.deterministic import check_deliverables
 from .contracts import (
     ActionOutcome,
@@ -63,6 +63,7 @@ from .ports import (
     ToolResult,
     ToolSpec,
 )
+from .review import ReviewRequest, ReviewUnavailable, ReviewVerdict, Validator
 
 # Consecutive write conflicts on one tool before escalating instead of retrying (FR16).
 MAX_CONFLICTS_PER_TOOL = 2
@@ -123,6 +124,13 @@ class _Run:
         )
         return done, unsure
 
+    def pending_approvals(self) -> tuple[str, ...]:
+        return tuple(
+            f"{r.tool}#{r.sequence}"
+            for r in self.ledger
+            if r.outcome in (ActionOutcome.AWAITING_APPROVAL, ActionOutcome.APPROVED)
+        )
+
 
 class _Stop(Exception):
     """Internal control flow: end the attempt with a prepared result."""
@@ -137,7 +145,7 @@ class AgentRuntime:
     def __init__(
         self,
         *,
-        registry: InMemoryRegistry,
+        registry: DefinitionSource,
         models: ModelRouter,
         tools: Iterable[ToolProvider] = (),
         skills: Iterable[SkillProvider] = (),
@@ -147,8 +155,10 @@ class AgentRuntime:
         policy: PolicyGate | None = None,
         global_policy: GlobalPolicy | None = None,
         clock: Clock | None = None,
+        validator: Validator | None = None,
     ) -> None:
         self._registry = registry
+        self._validator = validator
         self._models = models
         self._providers = list(tools)
         self._skill_providers = list(skills)
@@ -234,11 +244,16 @@ class AgentRuntime:
             )
         except DefinitionUnavailable as exc:
             raise reject("definition_unavailable", str(exc)) from None
-        if contract.validation_policy.independent_review:
-            # The independent validator arrives in Phase 4; never silently skip it.
-            raise reject("unsupported_validation", "independent review is not available yet")
-
-        scope = EffectiveScope.for_task(definition, contract, self._global_policy)
+        try:
+            scope = EffectiveScope.for_task(definition, contract, self._global_policy)
+        except UnknownRiskClass as exc:
+            raise reject("unknown_risk_class", str(exc)) from None
+        if scope.independent_review and self._validator is None:
+            # Never silently skip a required review (ADR-08).
+            raise reject(
+                "validator_unavailable",
+                "independent review is required but no validator is configured",
+            )
         grants = contract.capability_scope.shared_workspaces
         if (
             any(g.mode == "write" for g in grants)
@@ -443,6 +458,8 @@ class AgentRuntime:
         # An immediate cancellation must stop before any further external effect.
         if run.journal.control() is Control.CANCEL_IMMEDIATE:
             raise self._cancel(run)
+        if decision.needs_approval:
+            self._request_approval(run, spec, sequence, arguments, decision.reason)
         intent = ActionRecord(
             action_id=uuid4(),
             sequence=sequence,
@@ -455,6 +472,65 @@ class AgentRuntime:
         run.journal.record_action(StoredAction(intent, arguments))
         run.ledger.append(intent)
         self._invoke(run, spec, entry[1], intent, arguments)
+
+    def _request_approval(
+        self,
+        run: _Run,
+        spec: ToolSpec,
+        sequence: int,
+        arguments: dict[str, Any],
+        reason: str,
+    ) -> None:
+        """Record the exact call durably and pause until a person decides (ADR-39, FR14)."""
+        record = ActionRecord(
+            action_id=uuid4(),
+            sequence=sequence,
+            tool=spec.name,
+            side_effect=spec.side_effect,
+            idempotency_key=f"{run.contract.task_id}:{sequence}",
+            outcome=ActionOutcome.AWAITING_APPROVAL,
+            detail=reason,
+        )
+        run.journal.record_action(StoredAction(record, arguments))
+        run.ledger.append(record)
+        run.emit.emit(
+            "approval.requested",
+            {
+                "tool": spec.name,
+                "sequence": sequence,
+                "side_effect": spec.side_effect.name,
+                "arguments": arguments,
+                "reason": reason,
+            },
+        )
+        raise self._pause(
+            run, "awaiting_approval", f"'{spec.name}' (action {sequence}) needs human approval"
+        )
+
+    def _run_approved(self, run: _Run, catalogue: Catalogue, stored: StoredAction) -> None:
+        """Execute a call a person approved, exactly as recorded, if policy still allows it."""
+        rec = stored.record
+        run.emit.emit(
+            "approval.granted", {"tool": rec.tool, "sequence": rec.sequence, "detail": rec.detail}
+        )
+        entry = catalogue.get(rec.tool)
+        spec = entry[0] if entry else None
+        # Policy may have narrowed since the request; approval never overrides it.
+        decision = self._policy.authorise(run.scope, spec, rec.tool, stored.arguments)
+        if not decision.allowed:
+            denied = rec.model_copy(
+                update={"outcome": ActionOutcome.DENIED, "detail": decision.reason}
+            )
+            run.journal.record_action(StoredAction(denied, stored.arguments))
+            run.ledger[rec.sequence] = denied
+            run.emit.emit("action.denied", {"tool": rec.tool, "reason": decision.reason})
+            run.messages.append(_denied_message(rec.tool, decision.reason))
+            return
+        assert spec is not None and entry is not None
+        intent = rec.model_copy(update={"outcome": ActionOutcome.INTENDED, "detail": ""})
+        run.journal.record_action(StoredAction(intent, stored.arguments))
+        run.ledger[rec.sequence] = intent
+        self._invoke(run, spec, entry[1], intent, stored.arguments)
 
     def _invoke(
         self,
@@ -637,8 +713,14 @@ class AgentRuntime:
         run.findings = response.findings
         run.emit.emit("result.proposed", {"deliverables": sorted(response.deliverables)})
         report = check_deliverables(run.contract, response.deliverables)
-        if report.passed:
-            run.emit.emit("validation.passed", {"checks": ["deliverables"]})
+        deficiencies = list(report.deficiencies)
+        checks = ["deliverables"]
+        if report.passed and run.scope.independent_review:
+            verdict = self._review(run, response)
+            checks.append(f"independent_review:{verdict.reviewer}")
+            deficiencies = [f"review: {d}" for d in verdict.deficiencies]
+        if not deficiencies:
+            run.emit.emit("validation.passed", {"checks": checks})
             result = Result(
                 task_id=run.contract.task_id,
                 attempt_id=run.attempt_id,
@@ -652,24 +734,71 @@ class AgentRuntime:
             run.emit.emit("task.completed", {"usage": result.resource_usage.model_dump()})
             return result
 
-        run.emit.emit("validation.failed", {"deficiencies": list(report.deficiencies)})
+        run.emit.emit("validation.failed", {"checks": checks, "deficiencies": deficiencies})
         if run.corrections >= run.contract.validation_policy.max_correction_cycles:
             raise self._fail(
                 run,
                 "validation_failed",
-                "; ".join(report.deficiencies),
-                outstanding=report.deficiencies,
+                "; ".join(deficiencies),
+                outstanding=tuple(deficiencies),
                 validation=ValidationStatus.FAILED,
             )
         run.corrections += 1
         run.emit.emit("correction.requested", {"cycle": run.corrections})
+        # Bounded correction without director mediation (ADR-08). Reviewer text may echo
+        # the candidate, so it goes back as data; only the request itself is trusted.
         run.messages.append(
             Message(
                 role=Role.USER,
-                content=json.dumps({"validation_deficiencies": list(report.deficiencies)}),
+                content=json.dumps(
+                    {
+                        "correction_request": run.corrections,
+                        "instruction": "Validation found deficiencies. Fix them and return a "
+                        "corrected final result.",
+                    }
+                ),
+            )
+        )
+        run.messages.append(
+            Message(
+                role=Role.USER,
+                content=json.dumps({"validation_deficiencies": deficiencies}),
+                trusted=False,
             )
         )
         return None
+
+    def _review(self, run: _Run, response: ModelResponse) -> ReviewVerdict:
+        assert self._validator is not None
+        run.emit.emit("review.requested", {"cycle": run.corrections})
+        try:
+            verdict = self._validator.review(
+                ReviewRequest(
+                    contract=run.contract,
+                    deliverables=dict(response.deliverables),
+                    findings=response.findings,
+                    correction_cycle=run.corrections,
+                )
+            )
+        except ReviewUnavailable as exc:
+            # No verdict means no acceptance: fail closed, never complete (ADR-08).
+            raise self._fail(
+                run,
+                "validation_unavailable",
+                str(exc),
+                outstanding=("independent review did not produce a verdict",),
+                validation=ValidationStatus.FAILED,
+            ) from None
+        run.emit.emit(
+            "review.completed",
+            {
+                "passed": verdict.passed,
+                "reviewer": verdict.reviewer,
+                "review_task_id": str(verdict.review_task_id) if verdict.review_task_id else None,
+                "deficiencies": len(verdict.deficiencies),
+            },
+        )
+        return verdict
 
     # ---------------------------------------------------------- durability
 
@@ -735,7 +864,20 @@ class AgentRuntime:
             run.tool_calls += 1
             run.messages.append(_tool_call_message(rec.tool, stored.arguments))
             if rec.outcome is ActionOutcome.DENIED:
+                run.emit.emit(
+                    "action.reconciled",
+                    {"tool": rec.tool, "sequence": rec.sequence, "outcome": rec.outcome.value},
+                )
                 run.messages.append(_denied_message(rec.tool, rec.detail))
+                continue
+            if rec.outcome is ActionOutcome.AWAITING_APPROVAL:
+                raise self._pause(
+                    run,
+                    "awaiting_approval",
+                    f"'{rec.tool}' (action {rec.sequence}) still needs human approval",
+                )
+            if rec.outcome is ActionOutcome.APPROVED:
+                self._run_approved(run, catalogue, stored)
                 continue
             if rec.outcome in (ActionOutcome.SUCCEEDED, ActionOutcome.FAILED):
                 payload: dict[str, Any] = {"tool": rec.tool}
@@ -850,6 +992,7 @@ class AgentRuntime:
             completed_effects=done,
             uncertain_effects=unsure,
             resumable=resumable,
+            pending_approvals=run.pending_approvals(),
         )
         result = Result(
             task_id=run.contract.task_id,

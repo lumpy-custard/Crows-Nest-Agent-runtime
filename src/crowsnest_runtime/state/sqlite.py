@@ -41,9 +41,33 @@ from .store import (
     Lease,
     TaskNotFound,
     TaskRecord,
+    require_human,
 )
 
 _MIGRATIONS = "crowsnest_runtime.state.migrations.sqlite"
+
+
+def apply_migrations(db: sqlite3.Connection, now: str) -> None:
+    """Apply pending numbered migrations inside the caller's transaction."""
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations "
+        "(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+    )
+    done = {r[0] for r in db.execute("SELECT version FROM schema_migrations")}
+    files = sorted(
+        (f for f in resources.files(_MIGRATIONS).iterdir() if f.name.endswith(".sql")),
+        key=lambda f: f.name,
+    )
+    for f in files:
+        version = f.name.removesuffix(".sql")
+        if version in done:
+            continue
+        for statement in f.read_text(encoding="utf-8").split(";"):
+            if statement.strip():
+                db.execute(statement)
+        db.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", (version, now)
+        )
 
 
 def _ts(value: datetime) -> str:
@@ -79,25 +103,7 @@ class SQLiteTaskStore:
 
     def migrate(self) -> None:
         with self._tx() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations "
-                "(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
-            )
-            done = {r[0] for r in db.execute("SELECT version FROM schema_migrations")}
-            files = sorted(
-                f for f in resources.files(_MIGRATIONS).iterdir() if f.name.endswith(".sql")
-            )
-            for f in files:
-                version = f.name.removesuffix(".sql")
-                if version in done:
-                    continue
-                for statement in f.read_text(encoding="utf-8").split(";"):
-                    if statement.strip():
-                        db.execute(statement)
-                db.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-                    (version, self._now()),
-                )
+            apply_migrations(db, self._now())
 
     def close(self) -> None:
         with self._lock:
@@ -311,6 +317,13 @@ class SQLiteTaskStore:
             if unresolved:
                 seqs = ", ".join(str(r[0]) for r in unresolved)
                 raise InvalidTransition(f"resolve uncertain action(s) {seqs} before resuming")
+            waiting = db.execute(
+                "SELECT sequence FROM actions WHERE task_id = ? AND outcome = ?",
+                (str(task_id), ActionOutcome.AWAITING_APPROVAL.value),
+            ).fetchall()
+            if waiting:
+                seqs = ", ".join(str(r[0]) for r in waiting)
+                raise InvalidTransition(f"approve or deny action(s) {seqs} before resuming")
             db.execute(
                 "UPDATE tasks SET status = ?, status_reason = 'resumed', control = ?, "
                 "extra_steps = extra_steps + ?, extra_tool_calls = extra_tool_calls + ?, "
@@ -339,8 +352,9 @@ class SQLiteTaskStore:
     ) -> StoredAction:
         if outcome not in ("succeeded", "failed"):
             raise InvalidTransition("an action can only be resolved as succeeded or failed")
-        if not resolved_by.strip() or not note.strip():
-            raise InvalidTransition("resolution needs who resolved it and a note")
+        if not note.strip():
+            raise InvalidTransition("resolution needs a note with the evidence")
+        require_human(resolved_by, "a resolution")
         with self._tx() as db:
             task = self._require(db, task_id)
             if task["status"] != TaskStatus.PAUSED.value:
@@ -363,6 +377,59 @@ class SQLiteTaskStore:
                 (str(task_id), sequence),
             ).fetchone()
         return _action(updated)
+
+    def decide_approval(
+        self,
+        task_id: UUID,
+        sequence: int,
+        approved: bool,
+        *,
+        decided_by: str,
+        note: str,
+    ) -> StoredAction:
+        require_human(decided_by, "an approval decision")
+        if not note.strip():
+            raise InvalidTransition("an approval decision needs a note")
+        with self._tx() as db:
+            task = self._require(db, task_id)
+            if task["status"] != TaskStatus.PAUSED.value:
+                raise InvalidTransition("approvals can only be decided while the task is paused")
+            row = db.execute(
+                "SELECT * FROM actions WHERE task_id = ? AND sequence = ?",
+                (str(task_id), sequence),
+            ).fetchone()
+            if row is None:
+                raise TaskNotFound(f"task {task_id} has no action {sequence}")
+            if row["outcome"] != ActionOutcome.AWAITING_APPROVAL.value:
+                raise InvalidTransition(
+                    f"action {sequence} is {row['outcome']}, not awaiting approval"
+                )
+            outcome = ActionOutcome.APPROVED if approved else ActionOutcome.DENIED
+            verb = "approved" if approved else "denied"
+            db.execute(
+                "UPDATE actions SET outcome = ?, detail = ?, resolved_by = ? "
+                "WHERE task_id = ? AND sequence = ?",
+                (
+                    outcome.value,
+                    f"{verb} by {decided_by}: {note}",
+                    decided_by,
+                    str(task_id),
+                    sequence,
+                ),
+            )
+            updated = db.execute(
+                "SELECT * FROM actions WHERE task_id = ? AND sequence = ?",
+                (str(task_id), sequence),
+            ).fetchone()
+        return _action(updated)
+
+    def pending_approvals(self) -> list[tuple[UUID, StoredAction]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM actions WHERE outcome = ? ORDER BY recorded_at, task_id, sequence",
+                (ActionOutcome.AWAITING_APPROVAL.value,),
+            ).fetchall()
+        return [(UUID(r["task_id"]), _action(r)) for r in rows]
 
     # ---------------------------------------------------------------- journal
 

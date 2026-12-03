@@ -28,14 +28,37 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 class Decision:
     allowed: bool
     reason: str
+    # Allowed only after a person approves this exact call (ADR-39).
+    needs_approval: bool = False
 
     @classmethod
     def allow(cls) -> Decision:
         return cls(True, "allowed")
 
     @classmethod
+    def approval(cls, reason: str) -> Decision:
+        return cls(True, reason, needs_approval=True)
+
+    @classmethod
     def deny(cls, reason: str) -> Decision:
         return cls(False, reason)
+
+
+@dataclass(frozen=True)
+class RiskClass:
+    """Rules an operator attaches to a task risk class (ADR-08, ADR-39)."""
+
+    # Side-effect level from which every call needs human approval (None: no extra rule).
+    approval_at: SideEffectLevel | None = None
+    # Results must pass the independent validator.
+    independent_review: bool = False
+
+
+DEFAULT_RISK_CLASSES: dict[str, RiskClass] = {
+    "low": RiskClass(),
+    "medium": RiskClass(independent_review=True),
+    "high": RiskClass(approval_at=SideEffectLevel.MODIFY, independent_review=True),
+}
 
 
 @dataclass(frozen=True)
@@ -44,6 +67,12 @@ class GlobalPolicy:
 
     max_side_effect: SideEffectLevel = SideEffectLevel.EXECUTE
     denied_tools: frozenset[str] = frozenset()
+    # Deployment-wide approval threshold (None: only risk classes and tasks add approvals).
+    approval_at: SideEffectLevel | None = SideEffectLevel.EXECUTE
+    risk_classes: tuple[tuple[str, RiskClass], ...] = tuple(DEFAULT_RISK_CLASSES.items())
+
+    def risk_class(self, name: str) -> RiskClass | None:
+        return dict(self.risk_classes).get(name)
 
 
 @dataclass(frozen=True)
@@ -53,7 +82,9 @@ class EffectiveScope:
     executable_tools: frozenset[str]
     discoverable_tools: frozenset[str] | None
     max_side_effect: SideEffectLevel
-    approval_required_above_read: bool
+    # Lowest side-effect level that needs human approval; None means never.
+    approval_at: SideEffectLevel | None
+    independent_review: bool = False
 
     @classmethod
     def for_task(
@@ -63,9 +94,18 @@ class EffectiveScope:
         global_policy: GlobalPolicy | None = None,
     ) -> EffectiveScope:
         top = global_policy or GlobalPolicy()
+        risk = top.risk_class(contract.risk_policy.risk_class)
+        if risk is None:
+            raise UnknownRiskClass(
+                f"risk class '{contract.risk_policy.risk_class}' is not configured "
+                f"(known: {sorted(dict(top.risk_classes))})"
+            )
         executable = contract.capability_scope.allowed_tools - top.denied_tools
         if definition.tool_restriction is not None:
             executable = executable & definition.tool_restriction
+        thresholds = [t for t in (top.approval_at, risk.approval_at) if t is not None]
+        if contract.risk_policy.requires_human_approval:
+            thresholds.append(SideEffectLevel.PREPARE)
         return cls(
             executable_tools=frozenset(executable),
             discoverable_tools=definition.tool_restriction,
@@ -74,8 +114,14 @@ class EffectiveScope:
                 definition.max_side_effect,
                 contract.capability_scope.max_side_effect,
             ),
-            approval_required_above_read=contract.risk_policy.requires_human_approval,
+            approval_at=min(thresholds) if thresholds else None,
+            independent_review=(
+                contract.validation_policy.independent_review or risk.independent_review
+            ),
         )
+
+    def needs_approval(self, level: SideEffectLevel) -> bool:
+        return self.approval_at is not None and level >= self.approval_at
 
     def may_discover(self, name: str) -> bool:
         return self.discoverable_tools is None or name in self.discoverable_tools
@@ -100,15 +146,20 @@ class PolicyGate:
                 f"tool '{spec.name}' needs {spec.side_effect.name} but the task allows "
                 f"at most {scope.max_side_effect.name}"
             )
-        if scope.approval_required_above_read and spec.side_effect > SideEffectLevel.READ:
-            # No approval workflow exists yet (Phase 4): fail closed.
-            return Decision.deny(
-                f"tool '{spec.name}' requires human approval, which is unavailable"
-            )
         problem = validate_arguments(spec.input_schema, arguments)
         if problem:
             return Decision.deny(f"invalid arguments for '{spec.name}': {problem}")
+        if scope.needs_approval(spec.side_effect):
+            # Checked last: only a call that is otherwise fully allowed is put to a person.
+            return Decision.approval(
+                f"tool '{spec.name}' ({spec.side_effect.name}) needs human approval at "
+                f"{scope.approval_at.name} and above"  # type: ignore[union-attr]
+            )
         return Decision.allow()
+
+
+class UnknownRiskClass(ValueError):
+    """The task names a risk class the operator has not configured (fail closed)."""
 
 
 def validate_arguments(schema: dict[str, Any], arguments: dict[str, Any]) -> str | None:

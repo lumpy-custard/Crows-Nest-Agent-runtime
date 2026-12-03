@@ -347,3 +347,45 @@ def test_concurrent_claims_never_double_assign(factory):
     for t in threads:
         t.join()
     assert sorted(claimed) == sorted(ids)
+
+
+def test_approval_decisions(store):
+    c = make_contract()
+    store.enqueue(c, "standard")
+    lease = store.claim("w", 60, WIDE)
+    waiting = _intent(0, ActionOutcome.AWAITING_APPROVAL)
+    store.record_action(lease, StoredAction(waiting, {"amount": 5}))
+    store.record_action(lease, StoredAction(_intent(1, ActionOutcome.AWAITING_APPROVAL), {}))
+    with pytest.raises(InvalidTransition, match="paused"):
+        store.decide_approval(c.task_id, 0, True, decided_by="ops", note="early")
+    store.finish(lease, _result(c.task_id, reason="awaiting_approval"))
+    assert [(t, a.record.sequence) for t, a in store.pending_approvals()] == [
+        (c.task_id, 0),
+        (c.task_id, 1),
+    ]
+    with pytest.raises(InvalidTransition, match="person"):
+        store.decide_approval(c.task_id, 0, True, decided_by="agent:x", note="n")
+    with pytest.raises(InvalidTransition, match="note"):
+        store.decide_approval(c.task_id, 0, True, decided_by="ops", note="")
+    approved = store.decide_approval(c.task_id, 0, True, decided_by="ops", note="fine")
+    assert approved.record.outcome is ActionOutcome.APPROVED
+    assert approved.arguments == {"amount": 5}  # the decision never changes the call
+    with pytest.raises(InvalidTransition, match="approve or deny"):
+        store.resume(c.task_id, BudgetExtension())
+    denied = store.decide_approval(c.task_id, 1, False, decided_by="ops", note="no")
+    assert denied.record.outcome is ActionOutcome.DENIED and "denied by ops: no" in (
+        denied.record.detail
+    )
+    assert store.pending_approvals() == []
+    with pytest.raises(InvalidTransition, match="not awaiting"):
+        store.decide_approval(c.task_id, 1, True, decided_by="ops", note="changed mind")
+    assert store.resume(c.task_id, BudgetExtension()).status is TaskStatus.QUEUED
+
+
+def test_arguments_are_immutable_once_recorded(store):
+    c = make_contract()
+    store.enqueue(c, "standard")
+    lease = store.claim("w", 60, WIDE)
+    store.record_action(lease, StoredAction(_intent(0, ActionOutcome.AWAITING_APPROVAL), {"a": 1}))
+    store.record_action(lease, StoredAction(_intent(0, ActionOutcome.INTENDED), {"a": 999}))
+    assert store.actions(c.task_id)[0].arguments == {"a": 1}
