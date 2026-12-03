@@ -14,29 +14,61 @@ task:
       (invoiced 0).
     - difference = received - invoiced, rounded to cents.
     - A discrepancy is any invoice_id where the difference is not zero, or
-      where more than one payment was received. Types: underpaid, overpaid,
-      unpaid (no payment), duplicate_payment (more than one payment),
-      unknown_invoice (payment without an invoice). Do not list invoices that
-      reconcile exactly.
+      where more than one payment was received. Do not list invoices that
+      reconcile exactly. Each discrepancy has exactly one type, the first
+      that applies, in this order:
+      1. unknown_invoice: payments exist but there is no invoice;
+      2. unpaid: an invoice with no payment at all;
+      3. duplicate_payment: more than one payment was received;
+      4. underpaid: difference below zero;
+      5. overpaid: difference above zero.
+      List each invoice_id once.
 
-    Report the total invoiced, the total received and the net difference
-    (total received minus total invoiced). Calculate everything with code in
-    your terminal and report only figures your code printed. Save a short
-    Markdown report to /out/reconciliation_report.md, then return your
-    deliverables.
+    Do every calculation with code in your terminal. Have that code write the
+    summary as JSON to /out/reconciliation_summary.json (json.dump of the values
+    it computed, with the keys described below), and write a short Markdown
+    report to /out/reconciliation_report.md that states the three totals and
+    lists every discrepancy with its invoice id and type. Do not retype figures:
+    return the two file paths as your deliverables. The runtime reads the files
+    itself and checks them against the source data.
   deliverables:
     - name: reconciliation_summary
+      kind: structured
       description: >
-        The summary object itself (not a file path): total_invoiced,
+        Path of the JSON file your code wrote. Its content: total_invoiced,
         total_received, net_difference (numbers) and discrepancies, a list of
         objects with invoice_id, type, invoiced_amount, received_amount and
         difference.
+      max_bytes: 200000
+      output_schema:
+        type: object
+        properties:
+          total_invoiced: {type: number}
+          total_received: {type: number}
+          net_difference: {type: number}
+          discrepancies:
+            type: array
+            items:
+              type: object
+              properties:
+                invoice_id: {type: string}
+                type: {enum: [underpaid, overpaid, unpaid, duplicate_payment, unknown_invoice]}
+                invoiced_amount: {type: number}
+                received_amount: {type: number}
+                difference: {type: number}
+              required: [invoice_id, type, invoiced_amount, received_amount, difference]
+              additionalProperties: false
+        required: [total_invoiced, total_received, net_difference, discrepancies]
+        additionalProperties: false
     - name: report_path
-      description: Path of the saved Markdown report.
+      kind: artifact
+      media_type: text/markdown
+      description: Path of the Markdown report your code wrote.
+      max_bytes: 200000
   completion_criteria:
     - Totals and every discrepancy are computed from the data, not estimated.
-    - Every reported figure appears in the output of code you ran.
-    - The report is saved under /out.
+    - The summary file and the report come from code you ran and agree with each other.
+    - Both files are saved under /out.
   constraints:
     - Use only the provided synthetic data.
     - The worker has no network access.
@@ -45,6 +77,18 @@ task:
     max_side_effect: modify
     shared_workspaces:
       - {workspace_id: revenue-recon-synthetic, mode: read}
+  # Financial results need the reference check and an independent review
+  # (runtime.yaml: policy.risk_classes.financial, validation.agents).
+  risk_policy: {risk_class: financial}
+  validation_policy:
+    max_correction_cycles: 2
+    checks:
+      - id: reconciliation.reference
+        params:
+          invoices: revenue-recon-synthetic/invoices.csv
+          payments: revenue-recon-synthetic/payments.csv
+          summary: reconciliation_summary
+          report: report_path
   priority: normal
   limits:
     max_steps: 30

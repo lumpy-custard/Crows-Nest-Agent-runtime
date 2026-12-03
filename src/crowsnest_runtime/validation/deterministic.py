@@ -39,7 +39,9 @@ def check_deliverables(contract: TaskContract, deliverables: dict[str, Any]) -> 
     for name in sorted(set(deliverables) - set(declared)):
         deficiencies.append(f"deliverable '{name}' was not requested by the task contract")
     for name, spec in declared.items():
-        if spec.output_schema is None or _is_empty(deliverables.get(name)):
+        # File deliverables are paths here; their *content* is checked once the
+        # runtime has read the file (validation.pipeline, ADR-43).
+        if spec.is_file or spec.output_schema is None or _is_empty(deliverables.get(name)):
             continue
         for problem in schema.validate(deliverables[name], spec.output_schema, name):
             deficiencies.append(f"deliverable {problem}")

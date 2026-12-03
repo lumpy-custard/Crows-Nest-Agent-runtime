@@ -17,6 +17,7 @@
   - directors are scoped;
   - deliveries are idempotent;
   - hostile bodies get final answers.
+- [x] **Result integrity (Phase 4.1, ADR-43).** The runtime reads and hashes file deliverables itself, and registered checks recompute results in isolated workers. Every failure from the Phase 4 acceptance run has a regression test (`tests/test_result_integrity.py`). The Phase 4 acceptance harness needs one update: its probes must run with an execution environment, because file deliverables without one are now rejected before running (`environment_unavailable`).
 - [x] **Observability:** `/metrics`, `status`, JSON logs, and an alert table ([RUNBOOK.md](RUNBOOK.md)).
 - [x] **Retention and redaction:** `retention:` and `prune`, with secrets scrubbed before they are recorded.
 - [x] **Backups and restore:** `backup`, the restore procedure, and a guard that stops an older release from running on a newer schema.

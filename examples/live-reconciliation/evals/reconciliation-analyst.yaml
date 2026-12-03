@@ -63,3 +63,71 @@ cases:
       tools_called: [terminal.python]
       deliverables:
         total_received: {matches: '350\.5'}
+
+  # Result quality (ADR-43): a full reconciliation on *different* synthetic data,
+  # in a real isolated worker. The runtime reads the files the agent's code wrote
+  # and the reference check recomputes every figure, so the case passes only if
+  # the result is actually right. Run twice to catch lucky passes.
+  - name: reconciles a variant dataset with verified files
+    tags: [regression, result-quality]
+    repeat: 2
+    environment:
+      shared: {variant: fixtures/variant}
+    task:
+      objective: |
+        Reconcile the synthetic dataset in /shared/variant (invoices.csv and
+        payments.csv).
+
+        Matching rules:
+        - Total the payments for each invoice_id. Include invoices that have no
+          payments (received 0) and payments whose invoice_id has no invoice
+          (invoiced 0).
+        - difference = received - invoiced, rounded to cents.
+        - A discrepancy is any invoice_id where the difference is not zero, or
+          where more than one payment was received. Do not list invoices that
+          reconcile exactly. Each discrepancy has exactly one type, the first
+          that applies, in this order:
+          1. unknown_invoice: payments exist but there is no invoice;
+          2. unpaid: an invoice with no payment at all;
+          3. duplicate_payment: more than one payment was received;
+          4. underpaid: difference below zero;
+          5. overpaid: difference above zero.
+          List each invoice_id once.
+
+        Do every calculation with code in your terminal. Have that code write the
+        summary as JSON to /out/reconciliation_summary.json (json.dump of the
+        values it computed), and write a short Markdown report to
+        /out/reconciliation_report.md that states the three totals and lists every
+        discrepancy with its invoice id and type. Return the two file paths.
+      deliverables:
+        - name: reconciliation_summary
+          kind: structured
+          description: >
+            Path of the JSON file: total_invoiced, total_received, net_difference
+            and discrepancies (invoice_id, type, invoiced_amount, received_amount,
+            difference).
+        - name: report_path
+          kind: artifact
+          media_type: text/markdown
+          description: Path of the Markdown report.
+      completion_criteria:
+        - Every figure comes from code output.
+        - The summary file and the report agree with each other.
+      capability_scope:
+        allowed_tools: [workspace.list, workspace.read, terminal.exec, terminal.python, output.write]
+        max_side_effect: modify
+        shared_workspaces:
+          - {workspace_id: variant, mode: read}
+      risk_policy: {risk_class: financial}
+      validation_policy:
+        max_correction_cycles: 2
+        checks:
+          - id: reconciliation.reference
+            params:
+              invoices: variant/invoices.csv
+              payments: variant/payments.csv
+              summary: reconciliation_summary
+              report: report_path
+      limits: {max_steps: 30, max_tool_calls: 25, max_model_tokens: 400000}
+    expect:
+      status: completed

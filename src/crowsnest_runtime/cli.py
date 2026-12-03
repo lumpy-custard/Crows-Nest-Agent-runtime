@@ -26,6 +26,7 @@ Crows Nest service (ADR-41):
     crowsnest-runtime status [--json]                queue, escalations, publishing lag
     crowsnest-runtime prune [--apply]                apply retention windows (dry run by default)
     crowsnest-runtime backup FILE                    consistent online copy of the state database
+    crowsnest-runtime checks list|digest [PATH]      registered deterministic validators
 
 Agent definitions (ADR-40):
 
@@ -531,6 +532,34 @@ def cmd_prune(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_checks(args: argparse.Namespace) -> int:
+    """List registered checks, or print the digest to pin a check directory (ADR-43)."""
+    from .validation.checks import CheckRegistryError, directory_digest
+
+    if args.action == "digest":
+        if not args.path:
+            raise ConfigError("checks digest needs a directory")
+        try:
+            _out(directory_digest(Path(args.path)))
+        except (CheckRegistryError, OSError) as exc:
+            raise ConfigError(str(exc)) from None
+        return 0
+    cfg = load_config(args.config)
+    if not cfg.checks.ids():
+        _out("no checks are registered (checks: in runtime.yaml)")
+        return 0
+    rules = {f"risk class {n}": rc.checks for n, rc in cfg.runtime.policy.risk_classes.items()} | {
+        f"agent {n}": a.checks for n, a in cfg.runtime.validation.agents.items()
+    }
+    for check_id in cfg.checks.ids():
+        c = cfg.checks.get(check_id)
+        required = [where for where, ids in rules.items() if check_id in ids]
+        _out(f"{c.id} v{c.version}  sha256:{c.digest[:16]}  {c.description}")
+        _out(f"    code {c.code_dir}  command {' '.join(c.command)}")
+        _out(f"    required by: {', '.join(required) if required else 'tasks that name it'}")
+    return 0
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     """Consistent online copy of the state database (SQLite backup API)."""
     import sqlite3
@@ -811,6 +840,13 @@ def _evaluate(cfg: Any, args: argparse.Namespace) -> int:
         suite,
         models=cfg.build_model_router(),
         global_policy=cfg.global_policy,
+        environment=(
+            (lambda root: cfg.build_environment(root))
+            if cfg.runtime.execution.backend != "none"
+            else None
+        ),
+        workspace_dir=cfg.resolve(cfg.runtime.execution.workspace_root) / "evaluations",
+        checks=cfg.checks,
     )
     out = (
         Path(args.out)
@@ -976,6 +1012,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = with_config(sub.add_parser("prune", help="apply retention windows (dry run by default)"))
     p.add_argument("--apply", action="store_true", help="actually delete")
     p.set_defaults(func=cmd_prune)
+
+    p = with_config(sub.add_parser("checks", help="registered deterministic validators"))
+    p.add_argument("action", choices=("list", "digest"))
+    p.add_argument("path", nargs="?", help="check directory (digest)")
+    p.set_defaults(func=cmd_checks)
 
     p = with_config(sub.add_parser("backup", help="consistent online copy of the state database"))
     p.add_argument("file")

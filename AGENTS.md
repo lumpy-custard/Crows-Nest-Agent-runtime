@@ -12,6 +12,7 @@ This repository is the generic agent runtime. It runs standalone, and as a Crows
 - Isolated workers have no network. All network calls are made by the runtime process to operator-configured endpoints, without following redirects.
 - Every Crows Nest event uses the canonical event envelope. Handlers are safe under at-least-once delivery.
 - Approvals, definition activation and uncertain-outcome resolution are human decisions. Agent identities are refused.
+- Results are verified by the runtime (ADR-43). Files are read by the runtime, never taken on the model's word. Domain rules belong in registered, digest-pinned checks outside the core. After changing a check's code, re-pin it with `crowsnest-runtime checks digest`.
 - Use synthetic data only in tests and examples.
 
 ## Governance boundary

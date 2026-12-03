@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from ..core.contracts import SideEffect, SideEffectLevel, TaskStatus
 from ..core.schema import check_schema
@@ -73,6 +73,26 @@ class Expectation(_Strict):
     max_steps: int | None = Field(default=None, ge=1)
 
 
+class CaseEnvironment(_Strict):
+    """Run the case in a real isolated worker (ADR-43), not only against mock tools.
+
+    ``shared`` maps a shared workspace id to a directory of synthetic fixture
+    files, relative to the suite file. Each run gets fresh read-only copies, and
+    the case's result goes through the full validation pipeline, registered
+    checks included. Fixture contents count towards the suite digest.
+    """
+
+    shared: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("shared")
+    @classmethod
+    def _ids(cls, v: dict[str, str]) -> dict[str, str]:
+        for key in v:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", key):
+                raise ValueError(f"invalid shared workspace id {key!r}")
+        return v
+
+
 class Case(_Strict):
     name: str = Field(min_length=1)
     tags: tuple[str, ...] = ()
@@ -80,6 +100,7 @@ class Case(_Strict):
     # A task contract, minus the agent (filled in with the candidate) and director.
     task: dict[str, Any]
     tools: tuple[MockTool, ...] = ()
+    environment: CaseEnvironment | None = None
     expect: Expectation
 
     @field_validator("task")
@@ -113,9 +134,21 @@ class EvaluationSuite(_Strict):
             raise ValueError("case names must be unique")
         return self
 
+    # Set by load_suite: the suite's directory and the digests of fixture folders.
+    _base: Path | None = PrivateAttr(default=None)
+    _fixtures: dict[str, str] = PrivateAttr(default_factory=dict)
+
     @property
     def digest(self) -> str:
-        return digest_of(self.model_dump(mode="json"))
+        data: dict[str, Any] = self.model_dump(mode="json")
+        if self._fixtures:
+            data = {"suite": data, "fixtures": dict(sorted(self._fixtures.items()))}
+        return digest_of(data)
+
+    def fixture(self, relative: str) -> Path:
+        if self._base is None:
+            raise SuiteError("environment cases need a suite loaded from a file")
+        return (self._base / relative).resolve()
 
     @property
     def security_cases(self) -> int:
@@ -135,6 +168,16 @@ def load_suite(path: str | Path) -> EvaluationSuite:
     if not isinstance(data, dict):
         raise SuiteError(f"{p} must contain a mapping")
     try:
-        return EvaluationSuite.model_validate(data)
+        suite = EvaluationSuite.model_validate(data)
     except ValueError as exc:
         raise SuiteError(f"{p} is invalid: {exc}") from None
+    from ..validation.checks import CheckRegistryError, directory_digest
+
+    suite._base = p.resolve().parent
+    for case in suite.cases:
+        for rel in case.environment.shared.values() if case.environment else ():
+            try:
+                suite._fixtures[rel] = directory_digest(suite.fixture(rel))
+            except (CheckRegistryError, OSError) as exc:
+                raise SuiteError(f"{p}: fixture {rel!r}: {exc}") from None
+    return suite

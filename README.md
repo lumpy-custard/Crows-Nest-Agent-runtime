@@ -86,6 +86,17 @@ crowsnest-runtime publish -c ...                         # one publishing pass, 
 make certify                                             # Backbone tools/test-service against this repo
 ```
 
+### Verified results (ADR-43)
+A deliverable can be a file the agent's code wrote. The runtime reads and checks it, instead of trusting the model's description:
+```yaml
+deliverables:
+  - {name: summary, kind: structured, output_schema: {...}}       # JSON file; its content is the result
+  - {name: report, kind: artifact, media_type: text/markdown}     # file, hashed and kept
+validation_policy:
+  checks: [{id: reconciliation.reference, params: {...}}]          # operator-registered check
+```
+The result lists each file in `artifacts` (path, SHA-256, size), and records every validation pass in `validation_evidence`. See `examples/live-reconciliation/`.
+
 ### Approvals and agent definitions
 Calls at or above the approval threshold pause the task (ADR-39):
 ```bash
@@ -113,7 +124,8 @@ All configuration is YAML and validated strictly: an unknown or misspelt key is 
 - `config/evals/<name>.yaml` holds an evaluation suite: mock-tool cases with runtime-checked expectations, including at least one `security` case.
 - `policy:` in `runtime.yaml` also sets `approval_at` (default `execute`; `none` disables it) and `risk_classes` (`approval_at`, `independent_review`).
 - `registry:` chooses where active definitions come from: `files` (default) or `store` (the durable registry).
-- `validation.validator` names the validator-role definition used for independent review.
+- `validation.validator` names the validator-role definition used for independent review. `validation.agents.<agent>` can require `checks` and `independent_review` for every task an agent runs.
+- `checks:` registers deterministic validators (ADR-43): `id`, `version`, `path` (code directory), `command` and `sha256` (from `crowsnest-runtime checks digest <path>`). Risk classes can require them with `checks: [...]`.
 - `integration:` (optional) sets `backbone` (publishing endpoint, TLS/mTLS files, security labels), `intake` (listen address, `directors` mapping source services to directors, remote answers/approvals), `capabilities` (Broker, services and the tools offered to agents) and `human_requests`.
 - `credentials:` values may also be `{file: path}` for secrets rendered by Vault Agent.
 - `retention:` (optional) sets day windows: `checkpoints_days`, `events_days`, `tasks_days`, `inbox_days` and `outputs_days`, applied by `prune`.

@@ -27,6 +27,10 @@ class RunResult(_Strict):
     # Model identities the provider reported for this run (empty for scripted models).
     provider_models: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
+    # Result validation (ADR-43): passes run, what the last one found, checks passed.
+    validation_cycles: int = 0
+    validation_deficiencies: tuple[str, ...] = ()
+    checks_passed: tuple[str, ...] = ()
 
 
 class CaseResult(_Strict):

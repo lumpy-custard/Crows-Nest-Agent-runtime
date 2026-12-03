@@ -119,21 +119,68 @@ class RiskPolicy(_Contract):
     requires_human_approval: bool = False
 
 
+CHECK_ID = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$"
+
+
+class CheckRef(_Contract):
+    """A deterministic validator ("check") the result must pass (ADR-43).
+
+    Checks are registered, versioned and pinned by the operator; a task only names
+    them and supplies parameters. Unknown checks reject the task.
+    """
+
+    id: str = Field(pattern=CHECK_ID, max_length=120)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class ValidationPolicy(_Contract):
-    """How the result is checked before it is accepted (ADR-08)."""
+    """How the result is checked before it is accepted (ADR-08, ADR-43).
+
+    Structural and artifact checks always run; ``deterministic_checks`` is kept for
+    contract compatibility and cannot switch them off. ``checks`` adds registered
+    deterministic validators; operator policy can require more, never fewer.
+    """
 
     deterministic_checks: bool = True
     independent_review: bool = False
     max_correction_cycles: int = Field(default=2, ge=0, le=10)
+    checks: tuple[CheckRef, ...] = ()
+
+    @field_validator("checks")
+    @classmethod
+    def _distinct_checks(cls, v: tuple[CheckRef, ...]) -> tuple[CheckRef, ...]:
+        if len({c.id for c in v}) != len(v):
+            raise ValueError("each check may be named only once")
+        return v
+
+
+# Media types the runtime can verify itself for artifact deliverables.
+ARTIFACT_MEDIA_TYPES = ("application/json", "text/csv", "text/markdown", "text/plain")
 
 
 class Deliverable(_Contract):
-    """A named output the task must produce."""
+    """A named output the task must produce.
+
+    ``kind`` says how the runtime obtains and verifies it (ADR-43):
+
+    - ``value``: the model returns the value itself.
+    - ``artifact``: the model returns the path of a file it wrote under ``/out``.
+      The runtime opens the file itself (regular file, no links, inside ``/out``),
+      checks its format, keeps an integrity-hashed copy and records it in the
+      result's artifact manifest. A path to a missing file fails validation.
+    - ``structured``: like ``artifact`` but a JSON file whose *content* becomes the
+      deliverable. The runtime reads it; the model never retypes the figures.
+    """
 
     name: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_.-]+$")
     description: str = Field(default="", max_length=2_000)
     required: bool = True
-    # Optional JSON Schema subset checked deterministically before any review.
+    kind: Literal["value", "artifact", "structured"] = "value"
+    # For artifacts; structured deliverables are always application/json.
+    media_type: Literal["application/json", "text/csv", "text/markdown", "text/plain"] | None = None
+    max_bytes: int = Field(default=1_000_000, ge=1, le=50_000_000)
+    # JSON Schema subset checked deterministically: against the value, or against
+    # the parsed content of a structured or JSON artifact deliverable.
     output_schema: dict[str, Any] | None = None
 
     @field_validator("output_schema")
@@ -142,6 +189,32 @@ class Deliverable(_Contract):
         if v is not None:
             check_schema(v)  # SchemaError is a ValueError: the contract is rejected
         return v
+
+    @model_validator(mode="after")
+    def _kind_rules(self) -> Deliverable:
+        if self.kind == "value" and self.media_type is not None:
+            raise ValueError(f"deliverable '{self.name}': media_type is only for files")
+        if self.kind == "structured" and self.media_type not in (None, "application/json"):
+            raise ValueError(f"deliverable '{self.name}': structured deliverables are JSON")
+        if self.kind == "artifact" and self.media_type is None:
+            raise ValueError(
+                f"deliverable '{self.name}': artifacts need a media_type "
+                f"({', '.join(ARTIFACT_MEDIA_TYPES)})"
+            )
+        if (
+            self.kind == "artifact"
+            and self.output_schema is not None
+            and self.media_type != "application/json"
+        ):
+            raise ValueError(
+                f"deliverable '{self.name}': output_schema needs JSON content "
+                "(use kind structured or media_type application/json)"
+            )
+        return self
+
+    @property
+    def is_file(self) -> bool:
+        return self.kind != "value"
 
 
 class TaskContract(_Contract):
@@ -238,6 +311,44 @@ class MemoryProposal(_Contract):
     evidence_refs: tuple[str, ...] = ()
 
 
+class ArtifactRecord(_Contract):
+    """Integrity manifest entry for a file deliverable (ADR-43).
+
+    ``path`` is where the agent wrote it (``/out/...``); ``retained`` is the
+    runtime's own copy, relative to the execution workspace root, that was
+    validated and is kept after the worker is destroyed.
+    """
+
+    name: str
+    path: str
+    retained: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    bytes: int = Field(ge=0)
+    media_type: str
+
+
+class CheckOutcome(_Contract):
+    """What one registered check concluded about one candidate (ADR-43)."""
+
+    id: str
+    version: int
+    digest: str
+    passed: bool
+    findings: tuple[str, ...] = ()
+
+
+class ValidationRecord(_Contract):
+    """Evidence of one validation pass of a candidate result (ADR-43)."""
+
+    cycle: int = Field(ge=0)
+    passed: bool
+    stages: tuple[str, ...] = ()
+    deficiencies: tuple[str, ...] = ()
+    artifacts: tuple[ArtifactRecord, ...] = ()
+    checks: tuple[CheckOutcome, ...] = ()
+    reviewer: str | None = None
+
+
 class Result(_Contract):
     """Structured outcome returned to the director (ADR-24)."""
 
@@ -253,6 +364,10 @@ class Result(_Contract):
     validation_status: ValidationStatus = ValidationStatus.NOT_RUN
     memory_proposals: tuple[MemoryProposal, ...] = ()
     failure_report: FailureReport | None = None
+    # Integrity manifest of file deliverables, as validated (ADR-43).
+    artifacts: tuple[ArtifactRecord, ...] = ()
+    # Every validation pass of this attempt, including corrected candidates.
+    validation_evidence: tuple[ValidationRecord, ...] = ()
 
     @model_validator(mode="after")
     def _failure_needs_report(self) -> Result:
@@ -332,6 +447,7 @@ class Checkpoint(_Contract):
     usage: ResourceUsage = ResourceUsage()
     corrections: int = Field(default=0, ge=0)
     findings: tuple[str, ...] = ()
+    validation_evidence: tuple[ValidationRecord, ...] = ()
     validation_status: ValidationStatus = ValidationStatus.NOT_RUN
     configuration_version: str
 

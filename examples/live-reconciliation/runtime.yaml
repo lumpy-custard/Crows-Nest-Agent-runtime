@@ -5,6 +5,36 @@ schema_version: 1
 policy:
   max_side_effect: modify
   denied_tools: []
+  risk_classes:
+    low: {}
+    medium: {independent_review: true}
+    high: {approval_at: modify, independent_review: true}
+    # Financial results: the reference check recomputes them from the source
+    # data, and an independent reviewer judges what code cannot (ADR-43).
+    financial:
+      independent_review: true
+      checks: [reconciliation.reference]
+
+# Operator-registered deterministic validators (ADR-43). The code is pinned:
+# any change to the directory must be re-pinned with
+#   crowsnest-runtime checks digest checks/reconciliation
+checks:
+  - id: reconciliation.reference
+    version: 1
+    description: Recomputes the reconciliation from the source CSVs and checks summary and report.
+    path: checks/reconciliation
+    command: [python3, /check/check.py]
+    sha256: 880569240872ed9c1ea5481ee445e16d3df0559e6672268022c536ab60b06f5c
+    timeout_seconds: 60
+
+validation:
+  # Independent reviewer (a validator-role definition, activated like any other).
+  validator: {name: reconciliation-reviewer, version: 1}
+  # Whatever risk class a director chooses, this agent's results get both.
+  agents:
+    reconciliation-analyst:
+      checks: [reconciliation.reference]
+      independent_review: true
 
 agents_dir: agents
 results_dir: ../../var/live/results
