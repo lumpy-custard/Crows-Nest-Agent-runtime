@@ -119,6 +119,9 @@ class ToolResult(_Port):
     error: str | None = None
     # Set by services that enforce version checks or locks on writes (FR16).
     conflict: bool = False
+    # Set by tools that hand a question to a person (FR15): the task pauses until
+    # a person answers, and the answer becomes this call's output.
+    awaiting_input: bool = False
 
 
 class ToolOutcomeUnknown(Exception):

@@ -131,6 +131,13 @@ class _Run:
             if r.outcome in (ActionOutcome.AWAITING_APPROVAL, ActionOutcome.APPROVED)
         )
 
+    def pending_inputs(self) -> tuple[str, ...]:
+        return tuple(
+            f"{r.tool}#{r.sequence}"
+            for r in self.ledger
+            if r.outcome is ActionOutcome.AWAITING_INPUT
+        )
+
 
 class _Stop(Exception):
     """Internal control flow: end the attempt with a prepared result."""
@@ -278,6 +285,7 @@ class AgentRuntime:
         emit.emit(
             "task.started",
             {
+                "attempt_id": str(attempt_id),
                 "model": str(definition.model),
                 "role": definition.role.value,
                 "executable_tools": sorted(scope.executable_tools),
@@ -570,6 +578,8 @@ class AgentRuntime:
     ) -> None:
         """Record a definite outcome durably, then show it to the model as untrusted data."""
         name, sequence = intent.tool, intent.sequence
+        if outcome.ok and outcome.awaiting_input:
+            self._await_input(run, intent, arguments, outcome.output, causation)
         if outcome.ok:
             record = intent.model_copy(update={"outcome": ActionOutcome.SUCCEEDED})
             stored_output: Any = outcome.output
@@ -606,6 +616,29 @@ class AgentRuntime:
                     "write_conflict",
                     f"'{name}' hit {run.conflicts[name]} consecutive write conflicts",
                 )
+
+    def _await_input(
+        self,
+        run: _Run,
+        intent: ActionRecord,
+        arguments: dict[str, Any],
+        question: Any,
+        causation: UUID | None,
+    ) -> None:
+        """Record a question for a person durably and pause until it is answered (FR15)."""
+        record = intent.model_copy(update={"outcome": ActionOutcome.AWAITING_INPUT})
+        run.journal.record_action(StoredAction(record, arguments, question))
+        run.ledger[intent.sequence] = record
+        run.emit.emit(
+            "human_input.requested",
+            {"tool": intent.tool, "sequence": intent.sequence, "question": question},
+            causation_id=causation,
+        )
+        raise self._pause(
+            run,
+            "awaiting_human_input",
+            f"'{intent.tool}' (action {intent.sequence}) is waiting for a person's answer",
+        )
 
     def _track_repeats(
         self, run: _Run, name: str, arguments: dict[str, Any], *, failed: bool
@@ -731,7 +764,17 @@ class AgentRuntime:
                 resource_usage=run.usage(),
                 validation_status=ValidationStatus.PASSED,
             )
-            run.emit.emit("task.completed", {"usage": result.resource_usage.model_dump()})
+            # The outcome travels with the event so publishers need no store lookups (ADR-41).
+            run.emit.emit(
+                "task.completed",
+                {
+                    "attempt_id": str(run.attempt_id),
+                    "validation_status": result.validation_status.value,
+                    "deliverables": result.deliverables,
+                    "findings": list(result.findings),
+                    "usage": result.resource_usage.model_dump(),
+                },
+            )
             return result
 
         run.emit.emit("validation.failed", {"checks": checks, "deficiencies": deficiencies})
@@ -879,6 +922,12 @@ class AgentRuntime:
             if rec.outcome is ActionOutcome.APPROVED:
                 self._run_approved(run, catalogue, stored)
                 continue
+            if rec.outcome is ActionOutcome.AWAITING_INPUT:
+                raise self._pause(
+                    run,
+                    "awaiting_human_input",
+                    f"'{rec.tool}' (action {rec.sequence}) is still waiting for an answer",
+                )
             if rec.outcome in (ActionOutcome.SUCCEEDED, ActionOutcome.FAILED):
                 payload: dict[str, Any] = {"tool": rec.tool}
                 if rec.outcome is ActionOutcome.SUCCEEDED:
@@ -993,6 +1042,7 @@ class AgentRuntime:
             uncertain_effects=unsure,
             resumable=resumable,
             pending_approvals=run.pending_approvals(),
+            pending_inputs=run.pending_inputs(),
         )
         result = Result(
             task_id=run.contract.task_id,
@@ -1012,10 +1062,16 @@ class AgentRuntime:
         run.emit.emit(
             event,
             {
+                "attempt_id": str(run.attempt_id),
                 "reason": reason,
                 "detail": detail,
+                "resumable": resumable,
                 "completed_effects": list(done),
                 "uncertain_effects": list(unsure),
+                "pending_approvals": list(report.pending_approvals),
+                "pending_inputs": list(report.pending_inputs),
+                "outstanding_issues": list(outstanding),
+                "usage": result.resource_usage.model_dump(),
             },
         )
         return _Stop(result)

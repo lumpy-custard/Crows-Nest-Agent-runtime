@@ -15,7 +15,14 @@ Durable execution service (ADR-38):
     crowsnest-runtime resolve TASK_ID SEQ succeeded|failed --by NAME --note TEXT
     crowsnest-runtime priority TASK_ID low|normal|high|urgent
     crowsnest-runtime approvals                      calls waiting for a person
+    crowsnest-runtime questions                      questions agents asked people
+    crowsnest-runtime answer TASK_ID SEQ --by NAME --text ANSWER
     crowsnest-runtime approve|deny TASK_ID SEQ --by NAME --note TEXT
+
+Crows Nest service (ADR-41):
+
+    crowsnest-runtime serve [--workers N]            intake, workers and Backbone publishing
+    crowsnest-runtime publish                        publish pending events to Backbone once
 
 Agent definitions (ADR-40):
 
@@ -33,6 +40,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -99,6 +108,29 @@ def cmd_agents(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------- validate
 
 
+def _integration_problems(cfg: Any) -> list[str]:
+    integ = cfg.runtime.integration
+    out: list[str] = []
+    if integ.intake is not None:
+        if not integ.intake.directors:
+            out.append("integration.intake has no directors: every request would be rejected")
+        if integ.intake.accept_remote_approvals:
+            _out(
+                "warning: integration.intake.accept_remote_approvals is on. Backbone "
+                "deliveries are not authenticated, so anyone who can reach the intake "
+                "endpoint could approve gated actions (ADR-41)"
+            )
+        if integ.intake.host not in ("127.0.0.1", "localhost", "::1"):
+            _out(
+                f"note: intake listens on {integ.intake.host}; restrict it to the Backbone "
+                "delivery network"
+            )
+    caps = integ.capabilities
+    if caps is not None and caps.tools and caps.broker is None:
+        _out("note: no Broker configured; capability calls are not Broker-authorised")
+    return out
+
+
 def _governance_problems(cfg: Any) -> list[str]:
     from .registry.definitions import AgentRole, DefinitionUnavailable
 
@@ -139,6 +171,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     for missing in cfg.unserved_agents():
         problems.append(f"active agent has no model endpoint: {missing}")
     problems += _governance_problems(cfg)
+    problems += _integration_problems(cfg)
     try:
         cfg.build_model_router()
         if cfg.runtime.execution.backend != "none":
@@ -346,6 +379,132 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def cmd_priority(args: argparse.Namespace) -> int:
     level = Priority[args.level.upper()]
     return _control(args, lambda svc, tid: svc.reprioritise(tid, level))
+
+
+def cmd_questions(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    try:
+        pending = svc.store.pending_inputs()
+    finally:
+        svc.store.close()
+    if not pending:
+        _out("no questions are waiting for an answer")
+        return 0
+    for task_id, action in pending:
+        _out(f"{task_id}  #{action.record.sequence}  {_short(action.output, 600)}")
+    return 0
+
+
+def cmd_answer(args: argparse.Namespace) -> int:
+    def answer(svc, tid):
+        stored = svc.answer(tid, args.sequence, args.text, by=args.by)
+        _out(f"action {stored.record.sequence} answered")
+        _out(f"resume the task to continue: crowsnest-runtime resume {tid}")
+        return None
+
+    return _control(args, answer)
+
+
+def _integration_parts(cfg: Any, store: Any):
+    """Publisher and delivery handler for the configured integration (or None)."""
+    integ = cfg.runtime.integration
+    publisher = handler = None
+    if integ.backbone is not None:
+        from .integration.backbone import BackbonePublisher
+
+        publisher = BackbonePublisher(integ.backbone, store, broker=cfg.build_credential_broker())
+    if integ.intake is not None:
+        from .integration.intake import DeliveryHandler
+
+        handler = DeliveryHandler(store, integ.intake)
+    return publisher, handler
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = cfg.build_store()
+    try:
+        publisher, _ = _integration_parts(cfg, store)
+        if publisher is None:
+            raise ConfigError("integration.backbone is not configured")
+        count = publisher.flush()
+        failures = store.publish_failures(publisher.CURSOR)
+    finally:
+        store.close()
+    _out(f"published {count} event(s)")
+    for position, event_id, error in failures[-10:]:
+        _out(f"  refused #{position} {event_id}: {error}")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import signal
+
+    from .integration.intake import make_server
+    from .integration.server import RuntimeServer
+    from .service import ExecutionService, StoreEventSink
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    cfg = load_config(args.config)
+    store = cfg.build_store()
+    runtime = cfg.build_runtime(StoreEventSink(store), store=store)
+    services = [
+        ExecutionService(
+            store,
+            runtime,
+            settings=cfg.service_settings(),
+            worker_id=f"{args.worker_id or 'serve'}-{i}",
+        )
+        for i in range(args.workers)
+    ]
+    publisher, handler = _integration_parts(cfg, store)
+    intake = None
+    if handler is not None:
+
+        def ready() -> bool:
+            try:
+                store.list_tasks(TaskStatus.RUNNING)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+
+        intake = make_server(handler, cfg.runtime.integration.intake, ready=ready)
+    server = RuntimeServer(
+        services,
+        intake_server=intake,
+        publisher=publisher,
+        poll_seconds=args.poll_seconds,
+    )
+
+    def on_signal(signum, _frame):
+        if server.stopping.is_set():
+            _err("stopping immediately")
+            os._exit(130)
+        _err("stopping: finishing running tasks (signal again to exit now)")
+        server.stop()
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    where = (
+        f"intake on {cfg.runtime.integration.intake.host}:"
+        f"{intake.server_address[1]}{cfg.runtime.integration.intake.path}"
+        if intake is not None
+        else "no intake"
+    )
+    _err(
+        f"serving: {args.workers} worker(s), {where}, "
+        f"backbone publishing {'on' if publisher else 'off'}"
+    )
+    server.start()
+    try:
+        while not server.stopping.wait(0.5):
+            pass
+        server.join()
+    finally:
+        store.close()
+    return 0
 
 
 def cmd_approvals(args: argparse.Namespace) -> int:
@@ -639,6 +798,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--by", required=True, help="who established the outcome")
     p.add_argument("--note", required=True, help="evidence for the outcome")
     p.set_defaults(func=cmd_resolve)
+
+    p = with_config(sub.add_parser("questions", help="list questions agents asked people"))
+    p.set_defaults(func=cmd_questions)
+
+    p = with_config(sub.add_parser("answer", help="answer an agent's question"))
+    p.add_argument("task_id")
+    p.add_argument("sequence", type=int)
+    p.add_argument("--by", required=True, help="the person answering")
+    p.add_argument("--text", required=True, help="the answer")
+    p.set_defaults(func=cmd_answer)
+
+    p = with_config(sub.add_parser("serve", help="run as a Crows Nest service"))
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--worker-id", default=None)
+    p.add_argument("--poll-seconds", type=float, default=1.0)
+    p.set_defaults(func=cmd_serve)
+
+    p = with_config(sub.add_parser("publish", help="publish pending events to Backbone once"))
+    p.set_defaults(func=cmd_publish)
 
     p = with_config(sub.add_parser("approvals", help="list calls waiting for a person"))
     p.set_defaults(func=cmd_approvals)

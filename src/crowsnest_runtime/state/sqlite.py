@@ -324,6 +324,13 @@ class SQLiteTaskStore:
             if waiting:
                 seqs = ", ".join(str(r[0]) for r in waiting)
                 raise InvalidTransition(f"approve or deny action(s) {seqs} before resuming")
+            asking = db.execute(
+                "SELECT sequence FROM actions WHERE task_id = ? AND outcome = ?",
+                (str(task_id), ActionOutcome.AWAITING_INPUT.value),
+            ).fetchall()
+            if asking:
+                seqs = ", ".join(str(r[0]) for r in asking)
+                raise InvalidTransition(f"answer question(s) {seqs} before resuming")
             db.execute(
                 "UPDATE tasks SET status = ?, status_reason = 'resumed', control = ?, "
                 "extra_steps = extra_steps + ?, extra_tool_calls = extra_tool_calls + ?, "
@@ -423,6 +430,54 @@ class SQLiteTaskStore:
             ).fetchone()
         return _action(updated)
 
+    def answer_input(
+        self, task_id: UUID, sequence: int, answer: str, *, answered_by: str
+    ) -> StoredAction:
+        require_human(answered_by, "an answer")
+        if not answer.strip():
+            raise InvalidTransition("an answer cannot be empty")
+        with self._tx() as db:
+            task = self._require(db, task_id)
+            if task["status"] != TaskStatus.PAUSED.value:
+                raise InvalidTransition("questions can only be answered while the task is paused")
+            row = db.execute(
+                "SELECT * FROM actions WHERE task_id = ? AND sequence = ?",
+                (str(task_id), sequence),
+            ).fetchone()
+            if row is None:
+                raise TaskNotFound(f"task {task_id} has no action {sequence}")
+            if row["outcome"] != ActionOutcome.AWAITING_INPUT.value:
+                raise InvalidTransition(
+                    f"action {sequence} is {row['outcome']}, not waiting for an answer"
+                )
+            question = None if row["output_json"] is None else json.loads(row["output_json"])
+            output = {"question": question, "answer": answer, "answered_by": answered_by}
+            db.execute(
+                "UPDATE actions SET outcome = ?, detail = ?, output_json = ?, resolved_by = ? "
+                "WHERE task_id = ? AND sequence = ?",
+                (
+                    ActionOutcome.SUCCEEDED.value,
+                    f"answered by {answered_by}",
+                    json.dumps(output, default=str),
+                    answered_by,
+                    str(task_id),
+                    sequence,
+                ),
+            )
+            updated = db.execute(
+                "SELECT * FROM actions WHERE task_id = ? AND sequence = ?",
+                (str(task_id), sequence),
+            ).fetchone()
+        return _action(updated)
+
+    def pending_inputs(self) -> list[tuple[UUID, StoredAction]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM actions WHERE outcome = ? ORDER BY recorded_at, task_id, sequence",
+                (ActionOutcome.AWAITING_INPUT.value,),
+            ).fetchall()
+        return [(UUID(r["task_id"]), _action(r)) for r in rows]
+
     def pending_approvals(self) -> list[tuple[UUID, StoredAction]]:
         with self._lock:
             rows = self._db.execute(
@@ -504,6 +559,86 @@ class SQLiteTaskStore:
                     event.model_dump_json(),
                 ),
             )
+
+    def events_after(self, position: int, limit: int = 100) -> list[tuple[int, Event]]:
+        """Journal events after ``position``, oldest first, with their positions."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT position, event_json FROM events WHERE position > ? "
+                "ORDER BY position LIMIT ?",
+                (position, limit),
+            ).fetchall()
+        return [(r[0], Event.model_validate_json(r[1])) for r in rows]
+
+    # ------------------------------------------------- integration state (ADR-41)
+
+    def publish_cursor(self, name: str) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT position FROM publish_cursors WHERE name = ?", (name,)
+            ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def advance_publish_cursor(self, name: str, position: int) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO publish_cursors (name, position, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (name) DO UPDATE SET position = MAX(position, excluded.position), "
+                "updated_at = excluded.updated_at",
+                (name, position, self._now()),
+            )
+
+    def record_publish_failure(self, name: str, position: int, event_id: str, error: str) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO publish_failures "
+                "(name, position, event_id, error, recorded_at) VALUES (?, ?, ?, ?, ?)",
+                (name, position, event_id, error[:2_000], self._now()),
+            )
+
+    def publish_failures(self, name: str) -> list[tuple[int, str, str]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT position, event_id, error FROM publish_failures WHERE name = ? "
+                "ORDER BY position",
+                (name,),
+            ).fetchall()
+        return [(r[0], r[1], r[2]) for r in rows]
+
+    def inbox_seen(self, event_id: str) -> tuple[str, str] | None:
+        """(outcome, detail) of an already-received delivery, or ``None``."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT outcome, detail FROM inbox WHERE event_id = ?", (event_id,)
+            ).fetchone()
+        return None if row is None else (row[0], row[1])
+
+    def record_inbox(
+        self,
+        event_id: str,
+        event_type: str,
+        source_service: str,
+        outcome: str,
+        detail: str,
+        task_id: UUID | None = None,
+    ) -> bool:
+        """Remember a delivery. ``False`` if it was already recorded."""
+        with self._tx() as db:
+            cur = db.execute(
+                "INSERT INTO inbox (event_id, event_type, source_service, outcome, detail, "
+                "task_id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (event_id) DO NOTHING",
+                (
+                    event_id,
+                    event_type,
+                    source_service,
+                    outcome,
+                    detail[:2_000],
+                    None if task_id is None else str(task_id),
+                    self._now(),
+                ),
+            )
+            return cur.rowcount == 1
 
     def events(self, task_id: UUID) -> list[Event]:
         with self._lock:

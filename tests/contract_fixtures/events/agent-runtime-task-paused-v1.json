@@ -1,0 +1,48 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000005",
+  "event_type": "agent-runtime.task.paused",
+  "event_version": 1,
+  "occurred_at": "2026-12-03T09:00:00+00:00",
+  "recorded_at": "2026-12-03T09:00:00+00:00",
+  "trace_id": "00000000-0000-4000-8000-0000000000cc",
+  "correlation_id": "00000000-0000-4000-8000-0000000000cc",
+  "causation_id": null,
+  "source": {
+    "service": "agent-runtime",
+    "instance": null,
+    "trust_zone": "restricted"
+  },
+  "subject": {
+    "type": "agent-runtime.task",
+    "id": "00000000-0000-4000-8000-0000000000aa"
+  },
+  "security": {
+    "classification": "internal",
+    "contains_pii": false,
+    "internet_egress": false
+  },
+  "payload": {
+    "task_id": "00000000-0000-4000-8000-0000000000aa",
+    "actor_id": "agent:researcher@v1",
+    "attempt_id": "00000000-0000-4000-8000-0000000000ee",
+    "reason": "awaiting_approval",
+    "detail": "'write_note' (action 1) needs human approval",
+    "resumable": true,
+    "completed_effects": [
+      "search#0"
+    ],
+    "uncertain_effects": [],
+    "pending_approvals": [
+      "write_note#1"
+    ],
+    "pending_inputs": [],
+    "outstanding_issues": [],
+    "usage": {
+      "steps": 3
+    }
+  },
+  "metadata": {
+    "runtime_event_type": "task.paused",
+    "runtime_sequence": 4
+  }
+}

@@ -1,0 +1,89 @@
+# The runtime as a Crows Nest service (ADR-41). Example only: every endpoint,
+# identity and grant below must exist in the environment's governed production
+# component manifest first. Nothing here registers or authorises anything.
+#
+#   crowsnest-runtime validate -c examples/crowsnest/runtime.yaml
+#   crowsnest-runtime serve    -c examples/crowsnest/runtime.yaml --workers 2
+schema_version: 1
+
+policy:
+  max_side_effect: modify
+  approval_at: modify          # every MODIFY or EXECUTE call waits for a person
+
+agents_dir: ../../config/agents
+results_dir: ../../var/crowsnest/results
+registry: {source: files}
+
+service:
+  store: {backend: sqlite, path: ../../var/crowsnest/state.db}
+  max_concurrent: 4
+  reserved_for_directors: 1
+
+# Secrets by reference only. Vault Agent renders these files (mode 0600).
+credentials:
+  backbone-token: {file: /run/secrets/crowsnest/backbone-token}
+
+models:
+  - ref: {provider: crowsnest-gateway, name: quark-reconciliation}
+    base_url: http://172.19.0.8:8000/v1
+    expected_upstream_model: Qwen/Qwen3-8B
+    timeout_seconds: 660
+
+integration:
+  human_requests: true
+
+  # Milestones, results, escalations and traces go to Backbone.
+  backbone:
+    endpoint:
+      base_url: https://192.168.1.36:8443
+      server_hostname: backbone.crowsnest.local
+      ca_file: /run/secrets/crowsnest/workload-ca.pem
+      client_cert_file: /run/secrets/crowsnest/agent-runtime.crt
+      client_key_file: /run/secrets/crowsnest/agent-runtime.key
+    service_id: agent-runtime
+    trust_zone: restricted
+    security: {classification: internal, contains_pii: false}
+
+  # Backbone delivers subscribed director requests here.
+  intake:
+    host: 0.0.0.0
+    port: 8090
+    directors:
+      interface-agent-penny: penny
+      interface-agent-ava: ava
+    accept_remote_answers: true
+    # Off: Backbone deliveries are not authenticated (ADR-41). Approve with the CLI.
+    accept_remote_approvals: false
+
+  # Crows Nest service capabilities offered to agents as gated tools.
+  capabilities:
+    broker:
+      endpoint: {base_url: http://crowsnest-broker:8080}
+      principal_id: service:agent-runtime
+      agent_id: agent-runtime
+    services:
+      librarian: {base_url: http://librarian:8080}
+    tools:
+      - tool: librarian.retrieve
+        service: librarian
+        capability: librarian.retrieve
+        description: Retrieve provenance-bearing knowledge (claims, entities, chunks).
+        side_effect: read
+        input_schema:
+          type: object
+          properties: {query: {type: string, maxLength: 2000}, limit: {type: integer, minimum: 1, maximum: 50}}
+          required: [query]
+          additionalProperties: false
+      - tool: memory.propose
+        service: librarian
+        capability: librarian.proposal.create
+        description: Propose durable knowledge for review. Nothing is trusted until a person accepts it.
+        side_effect: prepare
+        idempotent: false
+        input_schema:
+          type: object
+          properties:
+            statement: {type: string, maxLength: 4000}
+            evidence: {type: array, items: {type: string}, maxItems: 20}
+          required: [statement]
+          additionalProperties: false

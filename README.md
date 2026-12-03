@@ -2,7 +2,7 @@
 
 A reusable, locally deployable agent execution engine for Crows Nest directors (Penny, Ava), specialists and validators. The core runs on its own; Crows Nest services are reached through replaceable adapters.
 
-**Status:** Phases 1–4 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: no Crows Nest adapters yet, and the durable store is single-host SQLite until PostgreSQL is added.
+**Status:** Phases 1–5 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: Crows Nest use needs governed registration and grants (ADR-41), and the durable store is single-host SQLite until PostgreSQL is added.
 
 Start with the [design package](docs/README.md).
 
@@ -19,6 +19,7 @@ Start with the [design package](docs/README.md).
 | `src/crowsnest_runtime/service.py` | Execution service: queue, leases, recovery, director controls. |
 | `src/crowsnest_runtime/state` | Durable task store interface, SQLite implementation and migrations. |
 | `src/crowsnest_runtime/execution` | Isolated Docker workers, workspaces and the task terminal. |
+| `src/crowsnest_runtime/integration` | Crows Nest adapters: Backbone publishing and delivery intake, service capabilities, `serve`. |
 | `src/crowsnest_runtime/config` | YAML configuration loader. |
 | `config/` | Deployment settings (`runtime.yaml`), agent definitions (`agents/`), skills (`skills/`) and evaluation suites (`evals/`). |
 | `docker/` | Worker image. |
@@ -64,6 +65,16 @@ crowsnest-runtime show <task-id> --events
 ```
 If a worker dies, its lease lapses and the next `work` resumes the task from its last checkpoint without repeating recorded actions.
 
+### Crows Nest service
+`serve` runs the runtime as a Crows Nest service (ADR-41). It runs the Backbone delivery endpoint, workers, and publishing of milestones and results to Backbone. See `examples/crowsnest/runtime.yaml`.
+```bash
+crowsnest-runtime serve -c examples/crowsnest/runtime.yaml --workers 2
+crowsnest-runtime questions -c ...                       # questions agents asked people
+crowsnest-runtime answer <task-id> <seq> --by lukas --text "Q3 only"   # then resume
+crowsnest-runtime publish -c ...                         # one publishing pass, shows refused events
+make certify                                             # Backbone tools/test-service against this repo
+```
+
 ### Approvals and agent definitions
 Calls at or above the approval threshold pause the task (ADR-39):
 ```bash
@@ -92,6 +103,8 @@ All configuration is YAML and validated strictly: an unknown or misspelt key is 
 - `policy:` in `runtime.yaml` also sets `approval_at` (default `execute`; `none` disables it) and `risk_classes` (`approval_at`, `independent_review`).
 - `registry:` chooses where active definitions come from: `files` (default) or `store` (the durable registry).
 - `validation.validator` names the validator-role definition used for independent review.
+- `integration:` (optional) sets `backbone` (publishing endpoint, TLS/mTLS files, security labels), `intake` (listen address, `directors` mapping source services to directors, remote answers/approvals), `capabilities` (Broker, services and the tools offered to agents) and `human_requests`.
+- `credentials:` values may also be `{file: path}` for secrets rendered by Vault Agent.
 - `config/skills/<name>.yaml` holds one skill: versioned instructions an agent can load on demand. Skills never grant permissions.
 - `execution:` in `runtime.yaml` turns on Docker workers (`backend: docker`) and sets the image, workspace root and resource limits. Worker hardening cannot be configured off.
 - `credentials:` in `runtime.yaml` maps a credential id to the *name* of an environment variable. Secret values never go in config files.

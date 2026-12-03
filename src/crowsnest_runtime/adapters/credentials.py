@@ -50,6 +50,58 @@ class EnvCredentialBroker:
         return Secret(value)
 
 
+class FileCredentialBroker:
+    """Reads secrets from files rendered by Vault Agent (or the orchestrator) at lease time.
+
+    ``mapping`` maps a credential id to a file path. Files must be regular files
+    that are not readable by other users; content is read fresh on every lease so
+    rotation needs no restart. Trailing newlines are stripped.
+    """
+
+    MAX_BYTES = 64 * 1024
+
+    def __init__(self, mapping: Mapping[str, str]) -> None:
+        self._mapping = dict(mapping)
+
+    def lease(self, credential_id: str, *, task_id: str, purpose: str) -> Secret:
+        import stat
+
+        path = self._mapping.get(credential_id)
+        if path is None:
+            raise CredentialDenied(f"credential {credential_id!r} is not configured")
+        try:
+            info = os.stat(path, follow_symlinks=True)
+        except OSError:
+            raise CredentialDenied(f"credential {credential_id!r} is not available") from None
+        if not stat.S_ISREG(info.st_mode):
+            raise CredentialDenied(f"credential {credential_id!r} is not a regular file")
+        if info.st_mode & stat.S_IROTH or info.st_mode & stat.S_IWOTH:
+            raise CredentialDenied(f"credential {credential_id!r} file is accessible to others")
+        if info.st_size > self.MAX_BYTES:
+            raise CredentialDenied(f"credential {credential_id!r} file is too large")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                value = fh.read(self.MAX_BYTES).rstrip("\r\n")
+        except (OSError, UnicodeDecodeError):
+            raise CredentialDenied(f"credential {credential_id!r} cannot be read") from None
+        if not value:
+            raise CredentialDenied(f"credential {credential_id!r} is empty")
+        return Secret(value)
+
+
+class ChainedCredentialBroker:
+    """Routes each credential id to the broker that holds it."""
+
+    def __init__(self, routes: Mapping[str, Any]) -> None:
+        self._routes = dict(routes)
+
+    def lease(self, credential_id: str, *, task_id: str, purpose: str) -> Secret:
+        broker = self._routes.get(credential_id)
+        if broker is None:
+            raise CredentialDenied(f"credential {credential_id!r} is not configured")
+        return broker.lease(credential_id, task_id=task_id, purpose=purpose)
+
+
 def scrub(value: Any, secret: str) -> Any:
     """Remove every occurrence of ``secret`` from ``value`` (deeply)."""
     if isinstance(value, str):

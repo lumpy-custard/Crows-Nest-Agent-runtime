@@ -1,0 +1,34 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000006",
+  "event_type": "agent-runtime.task.rejected",
+  "event_version": 1,
+  "occurred_at": "2026-12-03T09:00:00+00:00",
+  "recorded_at": "2026-12-03T09:00:00+00:00",
+  "trace_id": "00000000-0000-4000-8000-0000000000cc",
+  "correlation_id": "00000000-0000-4000-8000-0000000000cc",
+  "causation_id": null,
+  "source": {
+    "service": "agent-runtime",
+    "instance": null,
+    "trust_zone": "restricted"
+  },
+  "subject": {
+    "type": "agent-runtime.task",
+    "id": "00000000-0000-4000-8000-0000000000aa"
+  },
+  "security": {
+    "classification": "internal",
+    "contains_pii": false,
+    "internet_egress": false
+  },
+  "payload": {
+    "task_id": "00000000-0000-4000-8000-0000000000aa",
+    "actor_id": "agent:researcher@v1",
+    "reason": "definition_unavailable",
+    "detail": "researcher v9 is not registered"
+  },
+  "metadata": {
+    "runtime_event_type": "task.rejected",
+    "runtime_sequence": 5
+  }
+}

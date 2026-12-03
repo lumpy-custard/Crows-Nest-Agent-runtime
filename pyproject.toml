@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crowsnest-agent-runtime"
-version = "0.1.0"
+version = "0.6.0"
 description = "Generic, locally deployable agent execution runtime (standalone core with replaceable adapters)"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,7 +16,7 @@ dependencies = [
 crowsnest-runtime = "crowsnest_runtime.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "ruff>=0.6,<1"]
+dev = ["pytest>=8,<10", "ruff>=0.6,<1", "jsonschema>=4.18,<5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

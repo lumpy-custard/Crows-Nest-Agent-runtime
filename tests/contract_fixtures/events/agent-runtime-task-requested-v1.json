@@ -1,0 +1,47 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000101",
+  "event_type": "agent-runtime.task.requested",
+  "event_version": 1,
+  "occurred_at": "2026-12-03T09:00:00Z",
+  "recorded_at": "2026-12-03T09:00:01Z",
+  "trace_id": "00000000-0000-4000-8000-0000000000cc",
+  "correlation_id": "00000000-0000-4000-8000-0000000000cc",
+  "source": {
+    "service": "interface-agent-penny",
+    "trust_zone": "restricted"
+  },
+  "subject": {
+    "type": "agent-runtime.task",
+    "id": "00000000-0000-4000-8000-0000000000aa"
+  },
+  "security": {
+    "classification": "internal",
+    "contains_pii": false,
+    "internet_egress": false
+  },
+  "payload": {
+    "contract": {
+      "task_id": "00000000-0000-4000-8000-0000000000aa",
+      "correlation_id": "00000000-0000-4000-8000-0000000000cc",
+      "director_id": "penny",
+      "agent_definition": "researcher",
+      "agent_definition_version": 1,
+      "objective": "Summarise the synthetic reconciliation dataset.",
+      "deliverables": [
+        {
+          "name": "summary"
+        }
+      ],
+      "completion_criteria": [
+        "Every claim cites a source."
+      ],
+      "capability_scope": {
+        "allowed_tools": [
+          "search"
+        ],
+        "max_side_effect": "read"
+      }
+    },
+    "capacity_class": "standard"
+  }
+}

@@ -227,6 +227,8 @@ class FailureReport(_Contract):
     resumable: bool = False
     # Actions waiting for a human decision, as "tool#sequence" (ADR-39).
     pending_approvals: tuple[str, ...] = ()
+    # Questions waiting for a person's answer, as "tool#sequence".
+    pending_inputs: tuple[str, ...] = ()
 
 
 class MemoryProposal(_Contract):
@@ -273,6 +275,8 @@ class ActionOutcome(StrEnum):
     # Risk-gated actions (ADR-39): recorded with exact arguments, decided by a person.
     AWAITING_APPROVAL = "awaiting_approval"
     APPROVED = "approved"
+    # A question to a person (FR15): becomes SUCCEEDED, with the answer, once answered.
+    AWAITING_INPUT = "awaiting_input"
 
 
 class ActionRecord(_Contract):

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.0] — Unreleased — Phase 5: Crows Nest integration
+### Added
+- `crowsnest-runtime serve`: Backbone delivery intake, execution workers and Backbone publishing in one process, with graceful shutdown.
+- Backbone delivery intake (`agent-runtime.task.requested`, `task.control-requested`, `human-input.provided`, optional `approval.decided`) with director scoping, at-least-once dedupe, idempotent task submission and `request.rejected` reports.
+- Backbone publisher: milestone, result and escalation envelopes and per-attempt trace records from a durable journal cursor. Refused events are recorded (`publish`).
+- `human.request` tool and `questions` / `answer` commands: agents can ask the requesting person; the task waits durably.
+- Crows Nest service capabilities as gated tools, with Broker authorisation, trace propagation and escalation of unclear non-idempotent outcomes (e.g. `librarian.retrieve`, `librarian.proposal.create`).
+- Vault-rendered secret files (`credentials: {id: {file: path}}`) and mTLS client certificates for service endpoints.
+- `service.yaml`, `service-contract-tests.json`, generated event fixtures, `AGENTS.md` and `make certify` (Backbone `tools/test-service`).
+- Example `examples/crowsnest/runtime.yaml`. ADR-41.
+### Changed
+- Terminal task events carry their outcome (deliverables or the failure report with pending approvals and questions) and the attempt id.
+
 ## [0.5.0] — Unreleased — Phase 4: validation and governance
 ### Added
 - Independent review: `Validator` port and `AgentReviewer`, which runs a validator-role definition as an isolated child task with no tools and a strict verdict schema. Review failures fail closed (`validation_unavailable`, `validator_unavailable`).
