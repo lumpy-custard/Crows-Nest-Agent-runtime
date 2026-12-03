@@ -17,6 +17,10 @@ class InMemoryEventSink:
         with self._lock:
             self.events.append(event)
 
+    def of_type(self, event_type: str) -> list[Event]:
+        with self._lock:
+            return [e for e in self.events if e.event_type == event_type]
+
     def types(self) -> list[str]:
         return [e.event_type for e in self.events]
 

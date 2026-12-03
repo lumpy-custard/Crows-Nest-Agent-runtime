@@ -15,15 +15,23 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from ..adapters.openai_compat import OpenAICompatibleConfig
 from ..core.contracts import SideEffect, SideEffectLevel, TaskContract
 from ..execution.spec import ResourceLimits
-from ..policy.gate import GlobalPolicy
+from ..policy.gate import DEFAULT_RISK_CLASSES, GlobalPolicy, RiskClass
 from ..registry.definitions import AgentDefinition, InMemoryRegistry
 
 CONFIG_SCHEMA_VERSION = 1
@@ -37,12 +45,80 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+def _none_or_level(value: Any) -> Any:
+    return None if isinstance(value, str) and value.strip().lower() == "none" else value
+
+
+ApprovalLevel = Annotated[SideEffect | None, BeforeValidator(_none_or_level)]
+
+
+class RiskClassConfig(_Strict):
+    approval_at: ApprovalLevel = None
+    independent_review: bool = False
+
+
 class PolicyConfig(_Strict):
     max_side_effect: SideEffect = SideEffectLevel.EXECUTE
     denied_tools: frozenset[str] = frozenset()
+    # Every call at or above this level waits for a person (ADR-39). "none" disables it.
+    approval_at: ApprovalLevel = SideEffectLevel.EXECUTE
+    risk_classes: dict[str, RiskClassConfig] = Field(
+        default_factory=lambda: {
+            name: RiskClassConfig(
+                approval_at=rc.approval_at, independent_review=rc.independent_review
+            )
+            for name, rc in DEFAULT_RISK_CLASSES.items()
+        }
+    )
+
+    @field_validator("risk_classes")
+    @classmethod
+    def _class_names(cls, v: dict[str, RiskClassConfig]) -> dict[str, RiskClassConfig]:
+        import re
+
+        if not v:
+            raise ValueError("at least one risk class is required")
+        bad = [k for k in v if not re.fullmatch(r"[a-z][a-z0-9_-]*", k)]
+        if bad:
+            raise ValueError(f"invalid risk class name(s) {bad}")
+        return v
 
     def to_global_policy(self) -> GlobalPolicy:
-        return GlobalPolicy(max_side_effect=self.max_side_effect, denied_tools=self.denied_tools)
+        return GlobalPolicy(
+            max_side_effect=self.max_side_effect,
+            denied_tools=self.denied_tools,
+            approval_at=self.approval_at,
+            risk_classes=tuple(
+                (
+                    name,
+                    RiskClass(approval_at=rc.approval_at, independent_review=rc.independent_review),
+                )
+                for name, rc in sorted(self.risk_classes.items())
+            ),
+        )
+
+
+class RegistryConfig(_Strict):
+    """Where active agent definitions come from (ADR-40).
+
+    * ``files``: each agent file's ``activation`` block (a person's sign-off in
+      reviewed config) must point to a passing evaluation report for exactly that
+      definition.
+    * ``store``: the durable registry, managed with ``crowsnest-runtime
+      definitions ...`` (propose, evaluate, approve, activate). Agents can propose.
+    """
+
+    source: Literal["files", "store"] = "files"
+
+
+class ValidatorRef(_Strict):
+    name: str = Field(min_length=1)
+    version: int = Field(ge=1)
+
+
+class ValidationConfig(_Strict):
+    # The independent reviewer used when a task or its risk class requires review.
+    validator: ValidatorRef | None = None
 
 
 class ExecutionConfig(_Strict):
@@ -104,6 +180,8 @@ class RuntimeConfig(_Strict):
     # Where the CLI stores results and event logs, relative to this file.
     results_dir: str = "../var/results"
     service: ServiceConfig = ServiceConfig()
+    registry: RegistryConfig = RegistryConfig()
+    validation: ValidationConfig = ValidationConfig()
 
     @field_validator("models")
     @classmethod
@@ -137,8 +215,20 @@ class ActivationRecord(_Strict):
 
     approved_by: str = Field(min_length=1)
     approved_at: datetime
-    evaluation_evidence: str = Field(min_length=1)
+    # Path (relative to the agent file) of a passing evaluation report for exactly
+    # this definition, as written by ``crowsnest-runtime definitions evaluate``.
+    evaluation_report: str = Field(min_length=1)
     note: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _replaced_field(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "evaluation_evidence" in data:
+            raise ValueError(
+                "evaluation_evidence was replaced by evaluation_report: the path of a passing "
+                "evaluation report for this definition (crowsnest-runtime definitions evaluate)"
+            )
+        return data
 
 
 class AgentFile(_Strict):
@@ -197,9 +287,13 @@ def load_task(path: str | Path) -> TaskContract:
 def load_agents_into(registry: InMemoryRegistry, directory: str | Path) -> list[AgentFile]:
     """Register every ``*.yaml``/``*.yml`` definition in ``directory`` (sorted by name).
 
-    Definitions with an activation record are evaluated, approved and activated;
-    the others stay drafts.
+    A definition is activated only if its ``activation`` block names a person and
+    points to a passing evaluation report produced for exactly this definition
+    (ADR-30, ADR-40). Without the block it stays a draft and cannot run.
     """
+    from ..evaluation.report import ReportError, load_report
+    from ..state.store import InvalidTransition, require_human
+
     d = Path(directory)
     if not d.is_dir():
         raise ConfigError(f"agents directory {d} does not exist")
@@ -210,6 +304,12 @@ def load_agents_into(registry: InMemoryRegistry, directory: str | Path) -> list[
         try:
             registry.register(defn)
             if act is not None:
+                require_human(act.approved_by, "an activation")
+                report_path = (path.parent / act.evaluation_report).resolve()
+                report = load_report(report_path)
+                problem = report.supports(defn)
+                if problem:
+                    raise ConfigError(f"{path}: cannot activate: {problem} ({report_path})")
                 at = (
                     act.approved_at
                     if act.approved_at.tzinfo
@@ -218,14 +318,18 @@ def load_agents_into(registry: InMemoryRegistry, directory: str | Path) -> list[
                 registry.record_evaluation(
                     defn.name,
                     defn.version,
-                    passed=True,
-                    evidence_ref=act.evaluation_evidence,
+                    passed=report.passed,
+                    evidence_ref=f"{act.evaluation_report}#{report.definition_digest}",
                     at=at,
                 )
                 registry.approve(
                     defn.name, defn.version, approver=act.approved_by, at=at, note=act.note
                 )
                 registry.activate(defn.name, defn.version)
+        except ConfigError:
+            raise
+        except (ReportError, InvalidTransition) as exc:
+            raise ConfigError(f"{path}: {exc}") from None
         except Exception as exc:  # RegistryError and friends
             raise ConfigError(f"{path}: {exc}") from None
         loaded.append(entry)
@@ -237,7 +341,8 @@ class LoadedConfig(BaseModel):
 
     runtime: RuntimeConfig
     base_dir: Path
-    registry: InMemoryRegistry
+    # InMemoryRegistry (files) or SQLiteDefinitionRegistry (store); both resolve actives.
+    registry: Any
     agents: list[AgentFile]
     global_policy: GlobalPolicy
 
@@ -280,25 +385,67 @@ class LoadedConfig(BaseModel):
     def unserved_agents(self) -> list[str]:
         """Active agents whose pinned model has no configured endpoint."""
         served = {m.ref for m in self.runtime.models}
-        out = []
-        for entry in self.agents:
-            if entry.activation is not None and entry.agent.model not in served:
-                out.append(f"{entry.agent.name}@v{entry.agent.version} -> {entry.agent.model}")
-        return out
+        return [
+            f"{d.name}@v{d.version} -> {d.model}"
+            for d in self.active_definitions()
+            if d.model not in served
+        ]
 
     def build_runtime(self, events, broker=None):
         """The agent runtime with everything configured here."""
         from ..core.loop import AgentRuntime
 
         broker = broker or self.build_credential_broker()
+        models = self.build_model_router(broker)
+        tools = []
+        if self.runtime.registry.source == "store":
+            from ..registry.proposals import DefinitionProposalTool
+
+            # Usable only by tasks that are granted it; proposals land as drafts.
+            tools.append(DefinitionProposalTool(self.registry))
         return AgentRuntime(
             registry=self.registry,
-            models=self.build_model_router(broker),
+            models=models,
+            tools=tools,
             skills=self.build_skills(),
             environment=self.build_environment(),
             events=events,
             global_policy=self.global_policy,
+            validator=self.build_validator(models, events),
         )
+
+    def build_validator(self, models, events):
+        """The independent reviewer, or ``None`` if none is configured."""
+        ref = self.runtime.validation.validator
+        if ref is None:
+            return None
+        from ..validation.reviewer import AgentReviewer
+
+        return AgentReviewer(
+            registry=self.registry,
+            models=models,
+            events=events,
+            validator_name=ref.name,
+            validator_version=ref.version,
+            global_policy=self.global_policy,
+        )
+
+    def active_definitions(self) -> list[AgentDefinition]:
+        if self.runtime.registry.source == "store":
+            from ..registry.definitions import DefinitionStatus
+
+            return [
+                r.definition for r in self.registry.list() if r.status is DefinitionStatus.ACTIVE
+            ]
+        return [e.agent for e in self.agents if e.activation is not None]
+
+    def build_definition_registry(self):
+        """The durable registry (store mode), opened on the service database."""
+        from ..state.definitions import SQLiteDefinitionRegistry
+
+        reg = SQLiteDefinitionRegistry(self.resolve(self.runtime.service.store.path))
+        reg.migrate()
+        return reg
 
     def build_store(self):
         """Open (and migrate) the configured durable task store."""
@@ -340,14 +487,23 @@ def load_config(runtime_yaml: str | Path) -> LoadedConfig:
     """Load ``runtime.yaml`` and the agent definitions it points to."""
     path = Path(runtime_yaml)
     runtime = load_runtime_config(path)
-    registry = InMemoryRegistry()
+    base = path.parent.resolve()
     agents: list[AgentFile] = []
-    if runtime.agents_dir:
-        agents = load_agents_into(registry, path.parent / runtime.agents_dir)
-    return LoadedConfig(
+    registry: Any
+    if runtime.registry.source == "store":
+        from ..state.definitions import SQLiteDefinitionRegistry
+
+        registry = SQLiteDefinitionRegistry((base / runtime.service.store.path).resolve())
+        registry.migrate()
+    else:
+        registry = InMemoryRegistry()
+        if runtime.agents_dir:
+            agents = load_agents_into(registry, path.parent / runtime.agents_dir)
+    cfg = LoadedConfig(
         runtime=runtime,
-        base_dir=path.parent.resolve(),
+        base_dir=base,
         registry=registry,
         agents=agents,
         global_policy=runtime.policy.to_global_policy(),
     )
+    return cfg

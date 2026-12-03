@@ -2,7 +2,7 @@
 
 A reusable, locally deployable agent execution engine for Crows Nest directors (Penny, Ava), specialists and validators. The core runs on its own; Crows Nest services are reached through replaceable adapters.
 
-**Status:** Phases 1–3 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: no independent validator, approval workflow or Crows Nest adapters yet; the durable store is single-host SQLite until PostgreSQL is added.
+**Status:** Phases 1–4 of the [build plan](docs/BUILD-PLAN.md) plus real LLM integration (ADR-37). Not production-ready: no Crows Nest adapters yet, and the durable store is single-host SQLite until PostgreSQL is added.
 
 Start with the [design package](docs/README.md).
 
@@ -11,15 +11,16 @@ Start with the [design package](docs/README.md).
 |---|---|
 | `src/crowsnest_runtime/core` | Contracts, ports (interfaces) and the execution loop. Stdlib + pydantic only. |
 | `src/crowsnest_runtime/policy` | Scope narrowing and tool authorisation, enforced outside the model. |
-| `src/crowsnest_runtime/registry` | Versioned agent definitions and their approval lifecycle. |
-| `src/crowsnest_runtime/validation` | Deterministic result checks. |
+| `src/crowsnest_runtime/registry` | Versioned agent definitions, content digests, agent proposals. |
+| `src/crowsnest_runtime/validation` | Deterministic result checks and the independent reviewer. |
+| `src/crowsnest_runtime/evaluation` | Evaluation suites, runner and reports. |
 | `src/crowsnest_runtime/adapters` | Adapters: OpenAI-compatible model adapter, model router, scripted model, local tools, credentials, skills, event sinks. |
 | `src/crowsnest_runtime/cli.py` | Standalone command-line interface. |
 | `src/crowsnest_runtime/service.py` | Execution service: queue, leases, recovery, director controls. |
 | `src/crowsnest_runtime/state` | Durable task store interface, SQLite implementation and migrations. |
 | `src/crowsnest_runtime/execution` | Isolated Docker workers, workspaces and the task terminal. |
 | `src/crowsnest_runtime/config` | YAML configuration loader. |
-| `config/` | Deployment settings (`runtime.yaml`), agent definitions (`agents/`) and skills (`skills/`). |
+| `config/` | Deployment settings (`runtime.yaml`), agent definitions (`agents/`), skills (`skills/`) and evaluation suites (`evals/`). |
 | `docker/` | Worker image. |
 | `examples/tasks/` | Example task contracts. |
 | `examples/live-reconciliation/` | Live example: real LLM, Docker worker, synthetic revenue data. |
@@ -43,7 +44,7 @@ crowsnest-runtime show <task-id> -c examples/live-reconciliation/runtime.yaml --
 ```
 `run` stores `<task-id>.result.json` and `<task-id>.events.jsonl` under `results_dir`. Exit codes: 0 completed, 1 failed or invalid, 2 paused, 3 cancelled. (`python3 -m crowsnest_runtime` works without installing.)
 
-The live example needs the worker image (`make worker-image`), a reachable OpenAI-compatible endpoint, and the synthetic data copied into the shared workspace `revenue-recon-synthetic` under its `workspace_root`. The opt-in test does all of that in a temporary directory:
+The live example's analyst is a draft: evaluate it with `examples/live-reconciliation/evals/reconciliation-analyst.yaml` and sign it off before `run`. It also needs the worker image (`make worker-image`), a reachable OpenAI-compatible endpoint, and the synthetic data copied into the shared workspace `revenue-recon-synthetic` under its `workspace_root`. The opt-in test does all of that (live evaluation, a test-operator sign-off, the run) in a temporary directory:
 ```bash
 CROWSNEST_LIVE_LLM=1 python3 -m pytest -q tests/test_live_inference.py
 # another endpoint: CROWSNEST_LLM_BASE_URL=http://host:port/v1
@@ -63,11 +64,34 @@ crowsnest-runtime show <task-id> --events
 ```
 If a worker dies, its lease lapses and the next `work` resumes the task from its last checkpoint without repeating recorded actions.
 
+### Approvals and agent definitions
+Calls at or above the approval threshold pause the task (ADR-39):
+```bash
+crowsnest-runtime approvals -c config/runtime.yaml                      # what is waiting, with exact arguments
+crowsnest-runtime approve <task-id> <seq> --by lukas --note "checked the amount"   # or deny
+crowsnest-runtime resume <task-id>
+```
+An agent definition runs only after a passing evaluation and a person's sign-off (ADR-40). The shipped agents are drafts:
+```bash
+crowsnest-runtime definitions evaluate researcher 1 --suite config/evals/researcher.yaml \
+    --out config/evals/reports/researcher-v1.json -c config/runtime.yaml
+# files mode: add an activation block to the agent file pointing at that report
+# store mode (registry.source: store):
+crowsnest-runtime definitions propose agent.yaml --by lukas
+crowsnest-runtime definitions evaluate <name> <version> --suite suite.yaml --by lukas
+crowsnest-runtime definitions approve|activate <name> <version> --by lukas --note "..."
+crowsnest-runtime definitions show <name> <version>                     # status and history
+```
+
 ## Configuration
 All configuration is YAML and validated strictly: an unknown or misspelt key is an error.
 
 - `config/runtime.yaml` sets the mandatory global ceiling: the highest side-effect class (`read`, `prepare`, `modify`, `execute`) and tools that are always denied.
-- `config/agents/<name>.yaml` holds one versioned agent definition: its single approved model, prompt, tool restriction and side-effect ceiling. A definition only runs once it has an `activation` block naming the human approver and evaluation evidence. A change to an agent is a new `version`.
+- `config/agents/<name>.yaml` holds one versioned agent definition: its single approved model, prompt, tool restriction and side-effect ceiling. In `files` mode it runs only once its `activation` block names the human approver and points to a passing evaluation report for exactly that content. A change to an agent is a new `version` and needs a new report.
+- `config/evals/<name>.yaml` holds an evaluation suite: mock-tool cases with runtime-checked expectations, including at least one `security` case.
+- `policy:` in `runtime.yaml` also sets `approval_at` (default `execute`; `none` disables it) and `risk_classes` (`approval_at`, `independent_review`).
+- `registry:` chooses where active definitions come from: `files` (default) or `store` (the durable registry).
+- `validation.validator` names the validator-role definition used for independent review.
 - `config/skills/<name>.yaml` holds one skill: versioned instructions an agent can load on demand. Skills never grant permissions.
 - `execution:` in `runtime.yaml` turns on Docker workers (`backend: docker`) and sets the image, workspace root and resource limits. Worker hardening cannot be configured off.
 - `credentials:` in `runtime.yaml` maps a credential id to the *name* of an environment variable. Secret values never go in config files.

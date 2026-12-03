@@ -14,6 +14,16 @@ Durable execution service (ADR-38):
     crowsnest-runtime resume TASK_ID [--extra-steps N] [--extra-tool-calls N] [--extra-tokens N]
     crowsnest-runtime resolve TASK_ID SEQ succeeded|failed --by NAME --note TEXT
     crowsnest-runtime priority TASK_ID low|normal|high|urgent
+    crowsnest-runtime approvals                      calls waiting for a person
+    crowsnest-runtime approve|deny TASK_ID SEQ --by NAME --note TEXT
+
+Agent definitions (ADR-40):
+
+    crowsnest-runtime definitions list|show NAME VERSION
+    crowsnest-runtime definitions evaluate NAME VERSION --suite FILE [--out REPORT] [--by NAME]
+    crowsnest-runtime definitions propose FILE --by NAME [--rationale TEXT]       (store)
+    crowsnest-runtime definitions approve|reject NAME VERSION --by NAME --note TEXT (store)
+    crowsnest-runtime definitions activate|retire NAME VERSION --by NAME [--note TEXT] (store)
 
 Exit codes: 0 success/completed, 1 failed or invalid, 2 paused (needs a director),
 3 cancelled.
@@ -52,13 +62,26 @@ def _err(text: str) -> None:
 # --------------------------------------------------------------------- agents
 
 
+def _table(rows: list[tuple[str, ...]]) -> None:
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        _out("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
+
+
+def _definition_rows(cfg: Any) -> list[tuple[Any, str]]:
+    """(definition, status) for every known definition, from files or the store."""
+    if cfg.runtime.registry.source == "store":
+        return [(r.definition, r.status.value) for r in cfg.registry.list()]
+    return [
+        (e.agent, cfg.registry.get(e.agent.name, e.agent.version).status.value) for e in cfg.agents
+    ]
+
+
 def cmd_agents(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     served = {m.ref for m in cfg.runtime.models}
     rows = [("AGENT", "VERSION", "ROLE", "STATUS", "MODEL", "ENDPOINT")]
-    for entry in cfg.agents:
-        a = entry.agent
-        status = cfg.registry.get(a.name, a.version).status.value
+    for a, status in _definition_rows(cfg):
         rows.append(
             (
                 a.name,
@@ -69,13 +92,35 @@ def cmd_agents(args: argparse.Namespace) -> int:
                 "configured" if a.model in served else "missing",
             )
         )
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    for r in rows:
-        _out("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
+    _table(rows)
     return 0
 
 
 # ------------------------------------------------------------------- validate
+
+
+def _governance_problems(cfg: Any) -> list[str]:
+    from .registry.definitions import AgentRole, DefinitionUnavailable
+
+    out = []
+    ref = cfg.runtime.validation.validator
+    reviewing = sorted(
+        n for n, rc in cfg.runtime.policy.risk_classes.items() if rc.independent_review
+    )
+    if ref is None:
+        if reviewing:
+            _out(
+                f"note: risk class(es) {reviewing} require independent review but no "
+                "validation.validator is configured; such tasks will be rejected"
+            )
+        return out
+    try:
+        validator = cfg.registry.resolve_active(ref.name, ref.version)
+    except DefinitionUnavailable as exc:
+        return [f"validation.validator: {exc}"]
+    if validator.role is not AgentRole.VALIDATOR:
+        out.append(f"validation.validator {ref.name} v{ref.version} is not a validator")
+    return out
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -93,6 +138,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         problems.append(str(exc))
     for missing in cfg.unserved_agents():
         problems.append(f"active agent has no model endpoint: {missing}")
+    problems += _governance_problems(cfg)
     try:
         cfg.build_model_router()
         if cfg.runtime.execution.backend != "none":
@@ -302,6 +348,179 @@ def cmd_priority(args: argparse.Namespace) -> int:
     return _control(args, lambda svc, tid: svc.reprioritise(tid, level))
 
 
+def cmd_approvals(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    try:
+        pending = svc.store.pending_approvals()
+    finally:
+        svc.store.close()
+    if not pending:
+        _out("no calls are waiting for approval")
+        return 0
+    for task_id, action in pending:
+        r = action.record
+        _out(f"{task_id}  #{r.sequence} {r.tool} [{r.side_effect.name}]  {r.detail}")
+        _out(f"    arguments: {_short(action.arguments, 600)}")
+    return 0
+
+
+def _decide(args: argparse.Namespace, approved: bool) -> int:
+    def decide(svc, tid):
+        fn = svc.approve if approved else svc.deny
+        stored = fn(tid, args.sequence, by=args.by, note=args.note)
+        _out(
+            f"action {stored.record.sequence} ({stored.record.tool}): {stored.record.outcome.value}"
+        )
+        _out(f"resume the task to continue: crowsnest-runtime resume {tid}")
+        return None
+
+    return _control(args, decide)
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    return _decide(args, True)
+
+
+def cmd_deny(args: argparse.Namespace) -> int:
+    return _decide(args, False)
+
+
+# ---------------------------------------------------------------- definitions
+
+
+def _store_registry(cfg: Any) -> Any:
+    if cfg.runtime.registry.source != "store":
+        raise ConfigError(
+            "this command needs the durable registry: set registry.source: store in runtime.yaml"
+        )
+    return cfg.registry
+
+
+def _print_definition(record: Any) -> None:
+    d = record.definition
+    _out(f"definition:  {d.name} v{d.version} ({d.role.value})")
+    _out(f"status:      {record.status.value}")
+    _out(f"digest:      {record.digest}")
+    _out(f"model:       {d.model}")
+    _out(f"proposed by: {record.proposed_by}")
+    if record.rationale:
+        _out(f"rationale:   {record.rationale}")
+    ev = record.latest_evaluation
+    if ev is not None:
+        verdict = "passed" if ev.passed else "failed"
+        _out(
+            f"evaluation:  {verdict} ({ev.suite}, {len(ev.cases)} case(s), "
+            f"{ev.security_cases} security)"
+        )
+        for f in ev.failures()[:10]:
+            _out(f"  - {f}")
+
+
+def cmd_definitions(args: argparse.Namespace) -> int:
+    from .registry.definitions import RegistryError
+    from .state import StoreError
+
+    cfg = load_config(args.config)
+    action = args.action
+    try:
+        if action == "list":
+            rows = [("AGENT", "VERSION", "ROLE", "STATUS", "MODEL")]
+            for d, status in _definition_rows(cfg):
+                rows.append((d.name, str(d.version), d.role.value, status, str(d.model)))
+            _table(rows)
+            return 0
+        if action == "evaluate":
+            return _evaluate(cfg, args)
+        if action == "propose":
+            from .config import load_agent_file
+
+            entry = load_agent_file(args.file)
+            if entry.activation is not None:
+                raise ConfigError("remove the activation block: approval is a separate step")
+            rec = _store_registry(cfg).propose(
+                entry.agent, proposed_by=args.by, rationale=args.rationale or ""
+            )
+            _print_definition(rec)
+            return 0
+        reg = _store_registry(cfg) if action != "show" else None
+        if action == "show":
+            if cfg.runtime.registry.source == "store":
+                _print_definition(cfg.registry.get(args.name, args.version))
+                _out("history:")
+                for h in cfg.registry.history(args.name, args.version):
+                    note = f": {h.note}" if h.note else ""
+                    _out(f"  {h.at:%Y-%m-%d %H:%M:%S}  {h.action} by {h.actor}{note}")
+            else:
+                entry = cfg.registry.get(args.name, args.version)
+                _out(f"definition:  {args.name} v{args.version}")
+                _out(f"status:      {entry.status.value}")
+                if entry.evaluation is not None:
+                    _out(f"evaluation:  {entry.evaluation.evidence_ref}")
+                if entry.approval is not None:
+                    _out(f"approved by: {entry.approval.approver}")
+            return 0
+        if action == "approve":
+            rec = reg.approve(args.name, args.version, approver=args.by, note=args.note)
+        elif action == "reject":
+            rec = reg.reject(args.name, args.version, by=args.by, note=args.note)
+        elif action == "activate":
+            rec = reg.activate(args.name, args.version, by=args.by, note=args.note or "")
+        else:
+            rec = reg.retire(args.name, args.version, by=args.by, note=args.note or "")
+        _print_definition(rec)
+        return 0
+    except (StoreError, RegistryError) as exc:
+        _err(f"error: {exc}")
+        return 1
+
+
+def _evaluate(cfg: Any, args: argparse.Namespace) -> int:
+    from .evaluation import SuiteError, load_suite, run_suite
+
+    if cfg.runtime.registry.source == "store":
+        record = cfg.registry.get(args.name, args.version)
+        definition = record.definition
+    else:
+        definition = cfg.registry.get(args.name, args.version).definition
+    try:
+        suite = load_suite(args.suite)
+    except SuiteError as exc:
+        raise ConfigError(str(exc)) from None
+    _err(
+        f"evaluating {definition.name} v{definition.version} with {suite.name} "
+        f"({len(suite.cases)} case(s)) on {definition.model}"
+    )
+    report = run_suite(
+        definition,
+        suite,
+        models=cfg.build_model_router(),
+        global_policy=cfg.global_policy,
+    )
+    out = (
+        Path(args.out)
+        if args.out
+        else (
+            cfg.resolve(cfg.runtime.results_dir)
+            / "evaluations"
+            / f"{definition.name}-v{definition.version}-{report.finished_at:%Y%m%dT%H%M%S}.json"
+        )
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    for case in report.cases:
+        mark = "pass" if case.passed else "FAIL"
+        _out(f"  [{mark}] {case.name} {list(case.tags)}")
+    for f in report.failures():
+        _out(f"    - {f}")
+    if report.provider_models:
+        _out(f"provider model(s): {', '.join(report.provider_models)}")
+    _out(f"{'passed' if report.passed else 'failed'}; report: {out}")
+    if cfg.runtime.registry.source == "store":
+        cfg.registry.record_evaluation(report, recorded_by=args.by or "evaluation-runner")
+        _out("recorded against the draft in the registry")
+    return 0 if report.passed else 1
+
+
 def cmd_resolve(args: argparse.Namespace) -> int:
     def resolve(svc, tid):
         stored = svc.resolve(tid, args.sequence, args.outcome, resolved_by=args.by, note=args.note)
@@ -420,6 +639,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--by", required=True, help="who established the outcome")
     p.add_argument("--note", required=True, help="evidence for the outcome")
     p.set_defaults(func=cmd_resolve)
+
+    p = with_config(sub.add_parser("approvals", help="list calls waiting for a person"))
+    p.set_defaults(func=cmd_approvals)
+
+    for name, func, text in (
+        ("approve", cmd_approve, "approve a call that is waiting"),
+        ("deny", cmd_deny, "deny a call that is waiting"),
+    ):
+        p = with_config(sub.add_parser(name, help=text))
+        p.add_argument("task_id")
+        p.add_argument("sequence", type=int)
+        p.add_argument("--by", required=True, help="the person deciding")
+        p.add_argument("--note", required=True, help="why")
+        p.set_defaults(func=func)
+
+    d = sub.add_parser("definitions", help="agent definitions: evaluate, approve, activate")
+    dsub = d.add_subparsers(dest="action", required=True)
+    p = with_config(dsub.add_parser("list"))
+    for action in ("show", "approve", "reject", "activate", "retire", "evaluate"):
+        p = with_config(dsub.add_parser(action))
+        p.add_argument("name")
+        p.add_argument("version", type=int)
+        if action == "evaluate":
+            p.add_argument("--suite", required=True, help="evaluation suite YAML")
+            p.add_argument("--out", help="where to write the report")
+            p.add_argument("--by", help="who ran it (recorded in store mode)")
+        elif action != "show":
+            p.add_argument("--by", required=True, help="the person deciding")
+            p.add_argument("--note", required=action in ("approve", "reject"), default="")
+    p = with_config(dsub.add_parser("propose"))
+    p.add_argument("file", help="agent definition YAML (no activation block)")
+    p.add_argument("--by", required=True)
+    p.add_argument("--rationale", default="")
+    d.set_defaults(func=cmd_definitions)
 
     p = with_config(sub.add_parser("priority", help="change a task's priority"))
     p.add_argument("task_id")

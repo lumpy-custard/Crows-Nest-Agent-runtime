@@ -13,6 +13,12 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 4 status
+Implemented (ADR-39, ADR-40). Exit gate evidence:
+- Failed validation cannot silently pass. Deterministic and schema checks run first, then independent review; unavailable or contradictory review fails closed; correction is bounded.
+- No high-risk effect before approval. Gated calls pause with their exact arguments and need a person's decision, and approved calls are re-authorised and run without consulting the model. Tests cover crashes before and after approval, and agents trying to approve.
+- Definition changes require evaluation and approval. Content-digest-bound reports and a mandatory security case are checked in both registry modes, tampered definitions are refused, and agents can only propose.
+
 ### Phase 3 status
 Implemented (ADR-38): journal port, checkpoints and resume reconciliation in the core; SQLite task store behind a PostgreSQL-ready interface and conformance suite; execution service with fenced leases, heartbeat, lapsed-lease recovery, priority queue, director capacity reservation, pause/cancel/resume with budget extensions, uncertain-action resolution; CLI commands. Exit gate evidence: crash tests at every tool boundary and a real SIGKILL test; no duplicate effects for idempotent or reconcilable tools; uncertain outcomes escalate and block resume until resolved; priority and reservation contention tested.
 

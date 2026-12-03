@@ -11,10 +11,10 @@ from .ports import Clock, EventSink
 
 REDACTED = "[REDACTED]"
 
-# Matches credential-like keys ("token", "access_token", "apiKey", "password") but
-# not counters such as "prompt_tokens" or "max_model_tokens".
+# Matches credential-like keys ("token", "access_token", "apiKey", "password", "pass")
+# but not counters such as "prompt_tokens" or words such as "passed".
 _SENSITIVE_KEY = re.compile(
-    r"(pass(word|wd)?|secret|(^|[_.-])token($|[_.-])|api[_-]?key|credential|"
+    r"(pass(word|wd|phrase)|(^|[_.-])pass($|[_.-])|secret|(^|[_.-])token($|[_.-])|api[_-]?key|credential|"
     r"authori[sz]ation|cookie|private[_-]?key|session[_-]?id)",
     re.IGNORECASE,
 )

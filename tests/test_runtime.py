@@ -29,6 +29,7 @@ from crowsnest_runtime.adapters.models import FixedModelRouter, ScriptedModel
 from crowsnest_runtime.adapters.sinks import InMemoryEventSink
 from crowsnest_runtime.core.contracts import ActionOutcome
 from crowsnest_runtime.core.ports import ContextItem, ModelRef, Role, ToolSpec
+from crowsnest_runtime.policy.gate import GlobalPolicy
 
 
 def test_mock_specialist_completes_task(build, sink, catalogue):
@@ -150,18 +151,23 @@ def test_definition_ceiling_narrows_task_grant(registry, catalogue, sink):
     assert catalogue.invocations == []
 
 
-def test_human_approval_required_fails_closed(build, catalogue):
+def test_human_approval_required_pauses_before_any_effect(build, catalogue, sink):
     contract = make_contract(
         capability_scope=CapabilityScope(
             allowed_tools=frozenset({"write_note"}), max_side_effect=SideEffectLevel.MODIFY
         ),
-        risk_policy=RiskPolicy(risk_class="high", requires_human_approval=True),
+        risk_policy=RiskPolicy(risk_class="low", requires_human_approval=True),
     )
-    runtime, _ = build([plan(), call("write_note"), final(summary="x")])
+    runtime, model = build([plan(), call("write_note"), final(summary="x")])
     result = runtime.run(contract)
-    assert result.action_ledger[0].outcome is ActionOutcome.DENIED
+    assert result.status is TaskStatus.PAUSED
+    assert result.failure_report.reason == "awaiting_approval"
+    assert result.failure_report.pending_approvals == ("write_note#0",)
+    assert result.action_ledger[0].outcome is ActionOutcome.AWAITING_APPROVAL
     assert "approval" in result.action_ledger[0].detail
     assert catalogue.invocations == []
+    assert len(model.requests) == 2  # the model is not asked anything while waiting
+    assert sink.types()[-2:] == ["approval.requested", "task.paused"]
 
 
 def test_invalid_arguments_are_rejected_before_invocation(build, catalogue):
@@ -179,7 +185,10 @@ def test_uncertain_side_effect_pauses_and_escalates(build, sink, catalogue):
     )
     # A non-idempotent call with an unknown outcome must not be retried.
     registry_def = make_definition(name="payer", max_side_effect=SideEffectLevel.EXECUTE)
-    runtime, model = build([plan(), call("pay_invoice", amount=10), call("pay_invoice", amount=10)])
+    runtime, model = build(
+        [plan(), call("pay_invoice", amount=10), call("pay_invoice", amount=10)],
+        global_policy=GlobalPolicy(approval_at=None),  # isolate the uncertainty behaviour
+    )
     activate(runtime._registry, registry_def)
     result = runtime.run(contract.model_copy(update={"agent_definition": "payer"}))
 
@@ -251,7 +260,7 @@ def test_independent_review_request_is_not_silently_skipped(build):
     runtime, model = build([])
     result = runtime.run(make_contract(validation_policy=ValidationPolicy(independent_review=True)))
     assert result.status is TaskStatus.FAILED
-    assert result.failure_report.reason == "unsupported_validation"
+    assert result.failure_report.reason == "validator_unavailable"
     assert model.requests == []
 
 

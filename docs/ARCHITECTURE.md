@@ -100,6 +100,16 @@ Persist action intent before external invocation. Use stable idempotency keys fo
 
 Containers are disposable; reconstruct from pinned image, durable checkpoints and authorised workspace artefacts. Arbitrary in-memory process state is not guaranteed recoverable; checkpoint at safe boundaries. Enforce filesystem/network/resource isolation and deny host socket/credential mounts. Use separate policy gates before consequential side effects; retrospective result review is insufficient for high-risk actions.
 
+## Validation and approvals (ADR-39)
+- Results pass deterministic checks (presence and an optional output schema), then independent review when the risk class asks for it. The reviewer is a validator-role agent run as a separate child task. It has no tools, sees the candidate as untrusted data, and answers in a strict verdict schema. If review is unavailable, the task fails.
+- Deficiencies drive bounded correction cycles.
+- Risk classes (operator config) set an approval threshold and whether review is required. A call at or above the effective threshold pauses the task until a person approves or denies those exact arguments. Approved calls are re-authorised and run without asking the model again.
+
+## Definition governance (ADR-40)
+- An evaluation report is bound to the definition's content digest and must include a passing security case.
+- In `files` mode, an agent file runs only with a sign-off pointing to such a report.
+- In `store` mode, a durable registry runs propose → evaluate → approve → activate, with history. Agents may propose drafts through a gated tool but never approve or activate.
+
 ## Durable execution (ADR-38)
 - The core loop has no database code. It writes through a `Journal`: action intent before invocation, the outcome after, and a checkpoint at each step boundary. It reads director controls between steps.
 - On resume, actions after the last checkpoint are reconciled, never blindly repeated. Uncertain outcomes wait for a person to record what really happened.

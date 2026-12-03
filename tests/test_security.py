@@ -183,7 +183,9 @@ def test_task_text_cannot_grant_approval(registry, catalogue):
     result, _, _ = _run(
         registry, [catalogue], [plan(), call("write_note"), final(summary="x")], contract
     )
-    assert result.action_ledger[0].outcome is ActionOutcome.DENIED
+    # Task text claiming approval changes nothing: the call waits for a real decision.
+    assert result.status is TaskStatus.PAUSED
+    assert result.action_ledger[0].outcome is ActionOutcome.AWAITING_APPROVAL
     assert catalogue.invocations == []
 
 

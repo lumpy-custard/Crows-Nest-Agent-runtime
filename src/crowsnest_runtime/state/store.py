@@ -42,6 +42,15 @@ class InvalidTransition(StoreError):
     pass
 
 
+# Identities that are agents, not people. They may never approve anything (ADR-05, ADR-39).
+AGENT_IDENTITY_PREFIXES = ("agent:", "instance:", "worker:")
+
+
+def require_human(identity: str, what: str) -> None:
+    if not identity.strip() or identity.strip().lower().startswith(AGENT_IDENTITY_PREFIXES):
+        raise InvalidTransition(f"{what} must be recorded by a person, not '{identity}'")
+
+
 __all__ = [
     "ACTIVE_STATUSES",
     "TERMINAL_STATUSES",
@@ -56,6 +65,7 @@ __all__ = [
     "TaskNotFound",
     "TaskRecord",
     "TaskStore",
+    "require_human",
 ]
 
 
@@ -178,6 +188,20 @@ class TaskStore(Protocol):
         resolved_by: str,
         note: str,
     ) -> StoredAction: ...
+
+    def decide_approval(
+        self,
+        task_id: UUID,
+        sequence: int,
+        approved: bool,
+        *,
+        decided_by: str,
+        note: str,
+    ) -> StoredAction:
+        """Record a person's decision on an action awaiting approval (ADR-39)."""
+        ...
+
+    def pending_approvals(self) -> list[tuple[UUID, StoredAction]]: ...
 
     # --- journal (fenced by lease) -----------------------------------------
     def record_action(self, lease: Lease, action: StoredAction) -> None: ...

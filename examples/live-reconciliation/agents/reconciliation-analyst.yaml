@@ -13,8 +13,11 @@ agent:
   max_side_effect: modify
   planning_required: true
 
-activation:
-  approved_by: operator
-  approved_at: 2026-12-02T09:00:00Z
-  evaluation_evidence: tests/test_live_inference.py
-  note: Synthetic-data acceptance agent.
+# Draft until a person signs it off against a passing evaluation report for
+# exactly this definition (see ../evals/reconciliation-analyst.yaml):
+#
+# activation:
+#   approved_by: <your name>
+#   approved_at: <when>
+#   evaluation_report: ../evals/reports/reconciliation-analyst-v1.json
+#   note: Synthetic-data acceptance agent.

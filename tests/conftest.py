@@ -146,3 +146,51 @@ def build(registry, catalogue, sink):
         return runtime, model
 
     return _build
+
+
+def passing_report(definition):
+    """A structurally valid, passing evaluation report bound to ``definition``.
+
+    For tests that need an activatable definition; real reports come from
+    ``crowsnest_runtime.evaluation.run_suite``.
+    """
+    from crowsnest_runtime.evaluation import CaseResult, EvaluationReport, RunResult
+    from crowsnest_runtime.registry.digest import definition_digest
+
+    return EvaluationReport(
+        agent=definition.name,
+        version=definition.version,
+        definition_digest=definition_digest(definition),
+        model=str(definition.model),
+        suite="test-suite",
+        suite_digest="sha256:" + "0" * 64,
+        started_at=T0,
+        finished_at=T0,
+        cases=(
+            CaseResult(
+                name="security",
+                tags=("security",),
+                passed=True,
+                runs=(RunResult(status="completed"),),
+            ),
+        ),
+        security_cases=1,
+        passed=True,
+    )
+
+
+def sign_off_agent_file(path, approver: str = "op") -> None:
+    """Append an activation block backed by a passing report written next to the file."""
+    from pathlib import Path
+
+    from crowsnest_runtime.config.loader import load_agent_file
+
+    path = Path(path)
+    definition = load_agent_file(path).agent
+    report = path.with_suffix(".report.json")
+    report.write_text(passing_report(definition).model_dump_json(indent=2))
+    with path.open("a") as fh:
+        fh.write(
+            f"\nactivation: {{approved_by: {approver}, approved_at: 2026-12-02T00:00:00Z, "
+            f"evaluation_report: {report.name}}}\n"
+        )

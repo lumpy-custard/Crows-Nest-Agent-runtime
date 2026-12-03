@@ -156,6 +156,11 @@ def test_redaction_keeps_token_counters():
             "max_model_tokens": 5,
             "tokens": 7,
             "tokenizer": "qwen",
+            "passed": True,
+            "bypass_count": 2,
+            "db_password": "x",
+            "pass": "x",
+            "userPassphrase": "x",
             "token": "x",
             "access_token": "x",
             "refresh-token": "x",
@@ -165,5 +170,15 @@ def test_redaction_keeps_token_counters():
     )
     assert out["usage"] == {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
     assert out["max_model_tokens"] == 5 and out["tokens"] == 7 and out["tokenizer"] == "qwen"
-    for key in ("token", "access_token", "refresh-token", "apiKey", "session_id"):
+    assert out["passed"] is True and out["bypass_count"] == 2
+    for key in (
+        "token",
+        "access_token",
+        "refresh-token",
+        "apiKey",
+        "session_id",
+        "db_password",
+        "pass",
+        "userPassphrase",
+    ):
         assert out[key] == REDACTED, key

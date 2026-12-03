@@ -18,10 +18,15 @@ agent:
   max_side_effect: read
   planning_required: true
 
-# Human sign-off. Without this block the definition loads as a draft and
-# cannot run. A new version of the agent needs a new sign-off.
-activation:
-  approved_by: operator
-  approved_at: 2026-12-02T09:00:00Z
-  evaluation_evidence: evals/researcher-v1
-  note: Example definition for local development.
+# Human sign-off. Without an activation block the definition is a draft and
+# cannot run. The block must point to a passing evaluation report produced for
+# exactly this definition (any edit changes its digest and needs a new report):
+#
+#   crowsnest-runtime definitions evaluate researcher 1 \
+#       --suite config/evals/researcher.yaml --out config/evals/reports/researcher-v1.json
+#
+# activation:
+#   approved_by: <your name>
+#   approved_at: 2026-12-02T09:00:00Z
+#   evaluation_report: ../evals/reports/researcher-v1.json
+#   note: Reviewed the evaluation report.
