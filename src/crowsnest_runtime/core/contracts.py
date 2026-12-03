@@ -1,0 +1,290 @@
+"""Versioned task, result, event and checkpoint contracts (FR05, ADR-24).
+
+These are the machine-readable coordination contracts of the runtime. They are
+deliberately free of infrastructure concerns: no Backbone, storage or model
+vendor types appear here, so the core can run standalone (ADR-19).
+
+All contracts reject unknown fields and are immutable once constructed, so an
+invalid or tampered contract fails at the boundary instead of deep inside the
+execution loop.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import IntEnum, StrEnum
+from typing import Annotated, Any
+from uuid import UUID, uuid4
+
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+TASK_SCHEMA_VERSION = 1
+RESULT_SCHEMA_VERSION = 1
+EVENT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 1
+
+
+class _Contract(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Priority(IntEnum):
+    """Higher value runs first. Directors may reprioritise (ADR-10)."""
+
+    LOW = 10
+    NORMAL = 50
+    HIGH = 80
+    URGENT = 100
+
+
+class SideEffectLevel(IntEnum):
+    """Ordered side-effect classes (ADR-18). A grant at one level covers lower ones."""
+
+    READ = 1
+    PREPARE = 2
+    MODIFY = 3
+    EXECUTE = 4
+
+
+def _by_name(enum: type[IntEnum]):
+    """Accept enum members, their integer values, or case-insensitive names (for YAML)."""
+
+    def parse(value: Any) -> Any:
+        if isinstance(value, str) and not isinstance(value, enum):
+            try:
+                return enum[value.strip().upper()]
+            except KeyError:
+                names = ", ".join(m.name.lower() for m in enum)
+                raise ValueError(f"expected one of: {names}") from None
+        return value
+
+    return parse
+
+
+SideEffect = Annotated[SideEffectLevel, BeforeValidator(_by_name(SideEffectLevel))]
+PriorityLevel = Annotated[Priority, BeforeValidator(_by_name(Priority))]
+
+
+class CapabilityScope(_Contract):
+    """What a task may do. Anything not granted here is denied (fail closed).
+
+    ``allowed_tools`` restricts which tools may be *executed*; discovery of other
+    tools may still happen but never implies authority (ADR-11).
+    """
+
+    allowed_tools: frozenset[str] = frozenset()
+    max_side_effect: SideEffect = SideEffectLevel.READ
+
+
+class Limits(_Contract):
+    """Per-task budget (ADR-09). Exhausting any limit pauses and escalates."""
+
+    max_steps: int = Field(default=20, ge=1, le=10_000)
+    max_tool_calls: int = Field(default=20, ge=0, le=10_000)
+    max_model_tokens: int | None = Field(default=None, ge=1)
+
+
+class RiskPolicy(_Contract):
+    """Placeholder for the risk taxonomy that is still an open decision."""
+
+    risk_class: str = Field(default="low", pattern=r"^[a-z][a-z0-9_-]*$")
+    requires_human_approval: bool = False
+
+
+class ValidationPolicy(_Contract):
+    """How the result is checked before it is accepted (ADR-08)."""
+
+    deterministic_checks: bool = True
+    independent_review: bool = False
+    max_correction_cycles: int = Field(default=2, ge=0, le=10)
+
+
+class Deliverable(_Contract):
+    """A named output the task must produce."""
+
+    name: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_.-]+$")
+    description: str = Field(default="", max_length=2_000)
+    required: bool = True
+
+
+class TaskContract(_Contract):
+    """Structured assignment from a director to the execution service (FR05)."""
+
+    schema_version: int = TASK_SCHEMA_VERSION
+    task_id: UUID = Field(default_factory=uuid4)
+    correlation_id: UUID = Field(default_factory=uuid4)
+    parent_task_id: UUID | None = None
+    director_id: str = Field(min_length=1)
+    agent_definition: str = Field(min_length=1)
+    agent_definition_version: int = Field(ge=1)
+    objective: str = Field(min_length=1, max_length=20_000)
+    context_refs: tuple[str, ...] = ()
+    deliverables: tuple[Deliverable, ...] = Field(min_length=1)
+    completion_criteria: tuple[str, ...] = Field(min_length=1)
+    constraints: tuple[str, ...] = ()
+    capability_scope: CapabilityScope = CapabilityScope()
+    risk_policy: RiskPolicy = RiskPolicy()
+    priority: PriorityLevel = Priority.NORMAL
+    limits: Limits = Limits()
+    validation_policy: ValidationPolicy = ValidationPolicy()
+    effective_config_ref: str | None = None
+
+    @field_validator("schema_version")
+    @classmethod
+    def _known_schema(cls, v: int) -> int:
+        if v != TASK_SCHEMA_VERSION:
+            raise ValueError(f"unsupported task schema_version {v}")
+        return v
+
+    @field_validator("completion_criteria")
+    @classmethod
+    def _non_blank_criteria(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not c.strip() for c in v):
+            raise ValueError("completion criteria must not be blank")
+        return v
+
+    @model_validator(mode="after")
+    def _unique_deliverables(self) -> TaskContract:
+        names = [d.name for d in self.deliverables]
+        if len(names) != len(set(names)):
+            raise ValueError("deliverable names must be unique")
+        if self.parent_task_id is not None and self.parent_task_id == self.task_id:
+            raise ValueError("a task cannot be its own parent")
+        return self
+
+
+class TaskStatus(StrEnum):
+    """Lifecycle states from ARCHITECTURE.md. Phase 1 uses a subset."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    WAITING = "waiting"
+    PAUSED = "paused"
+    VALIDATING = "validating"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLING = "cancelling"
+    CANCELLED = "cancelled"
+
+
+class ValidationStatus(StrEnum):
+    NOT_RUN = "not_run"
+    PASSED = "passed"
+    FAILED = "failed"
+
+
+class ResourceUsage(_Contract):
+    steps: int = 0
+    tool_calls: int = 0
+    model_calls: int = 0
+    model_tokens: int = 0
+
+
+class FailureReport(_Contract):
+    """Explains why work stopped and what may already have happened (ADR-09, ADR-32)."""
+
+    reason: str
+    detail: str = ""
+    completed_effects: tuple[str, ...] = ()
+    uncertain_effects: tuple[str, ...] = ()
+    resumable: bool = False
+
+
+class MemoryProposal(_Contract):
+    """A proposal to durable memory; never a direct write (ADR-07)."""
+
+    summary: str = Field(min_length=1, max_length=4_000)
+    evidence_refs: tuple[str, ...] = ()
+
+
+class Result(_Contract):
+    """Structured outcome returned to the director (ADR-24)."""
+
+    schema_version: int = RESULT_SCHEMA_VERSION
+    task_id: UUID
+    attempt_id: UUID
+    status: TaskStatus
+    deliverables: dict[str, Any] = Field(default_factory=dict)
+    findings: tuple[str, ...] = ()
+    outstanding_issues: tuple[str, ...] = ()
+    action_ledger: tuple[ActionRecord, ...] = ()
+    resource_usage: ResourceUsage = ResourceUsage()
+    validation_status: ValidationStatus = ValidationStatus.NOT_RUN
+    memory_proposals: tuple[MemoryProposal, ...] = ()
+    failure_report: FailureReport | None = None
+
+    @model_validator(mode="after")
+    def _failure_needs_report(self) -> Result:
+        if self.status in (TaskStatus.FAILED, TaskStatus.PAUSED) and self.failure_report is None:
+            raise ValueError(f"{self.status.value} result requires a failure_report")
+        if self.status is TaskStatus.COMPLETED and self.validation_status is not (
+            ValidationStatus.PASSED
+        ):
+            raise ValueError("a completed result must have passed validation")
+        return self
+
+
+class ActionOutcome(StrEnum):
+    INTENDED = "intended"
+    DENIED = "denied"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
+class ActionRecord(_Contract):
+    """One entry in the action ledger: intent is recorded before invocation."""
+
+    action_id: UUID
+    sequence: int = Field(ge=0)
+    tool: str
+    side_effect: SideEffectLevel
+    idempotency_key: str
+    outcome: ActionOutcome
+    detail: str = ""
+
+
+class Event(_Contract):
+    """Structured, redacted runtime event (ADR-20).
+
+    Field naming mirrors the Crows Nest event envelope where it overlaps so a
+    Backbone adapter can map it, but the core does not depend on that schema.
+    """
+
+    schema_version: int = EVENT_SCHEMA_VERSION
+    event_id: UUID = Field(default_factory=uuid4)
+    task_id: UUID
+    correlation_id: UUID
+    causation_id: UUID | None = None
+    actor_id: str
+    timestamp: datetime
+    sequence: int = Field(ge=0)
+    event_type: str = Field(pattern=r"^[a-z0-9]+([._-][a-z0-9]+)*$")
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class Checkpoint(_Contract):
+    """Durable execution state at a safe boundary. Persisted from Phase 3."""
+
+    schema_version: int = CHECKPOINT_SCHEMA_VERSION
+    task_id: UUID
+    sequence: int = Field(ge=0)
+    state: TaskStatus
+    plan: tuple[str, ...] = ()
+    context_refs: tuple[str, ...] = ()
+    summary: str = ""
+    action_ledger_position: int = Field(default=0, ge=0)
+    remaining_steps: int = Field(ge=0)
+    remaining_tool_calls: int = Field(ge=0)
+    validation_status: ValidationStatus = ValidationStatus.NOT_RUN
+    configuration_version: str
+
+
+Result.model_rebuild()

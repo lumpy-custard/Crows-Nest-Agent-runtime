@@ -1,0 +1,22 @@
+# Example task contract, as a director (Penny/Ava) would submit it.
+schema_version: 1
+
+task:
+  director_id: penny
+  agent_definition: researcher
+  agent_definition_version: 1
+  objective: Summarise the synthetic reconciliation dataset.
+  deliverables:
+    - name: summary
+      description: A short summary with cited sources.
+  completion_criteria:
+    - Every claim cites a source.
+  constraints:
+    - Use only the synthetic dataset.
+  capability_scope:
+    allowed_tools: [search]
+    max_side_effect: read
+  priority: normal                # low | normal | high | urgent
+  limits:
+    max_steps: 10
+    max_tool_calls: 5
