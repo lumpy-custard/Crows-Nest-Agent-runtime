@@ -210,6 +210,52 @@ def test_status_command(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["uncertain_actions"] == 0
 
 
+@pytest.mark.parametrize(
+    ("problems", "expected"),
+    [
+        ({}, 0),
+        ({"expired_leases": 1}, 1),
+        ({"uncertain_actions": 1}, 1),
+        ({"publish_failures": 1}, 1),
+        ({"expired_leases": 2, "uncertain_actions": 1, "publish_failures": 3}, 1),
+    ],
+    ids=["healthy", "expired-lease", "uncertain-action", "publish-failure", "multiple"],
+)
+def test_status_exit_code_is_the_same_for_text_and_json(
+    tmp_path, capsys, monkeypatch, problems, expected
+):
+    # P6-01: `status --json` returned 0 while attention was needed.
+    healthy = SQLiteTaskStore.stats
+    monkeypatch.setattr(SQLiteTaskStore, "stats", lambda self: {**healthy(self), **problems})
+    (tmp_path / "runtime.yaml").write_text(
+        "agents_dir: null\nservice: {store: {path: state/rt.db}}\n"
+    )
+    cfg = ["-c", str(tmp_path / "runtime.yaml")]
+    assert main(["status", *cfg]) == expected
+    capsys.readouterr()
+    assert main(["status", "--json", *cfg]) == expected
+    out = json.loads(capsys.readouterr().out)
+    for key, value in problems.items():
+        assert out[key] == value
+
+
+def test_status_json_flags_a_real_expired_lease(tmp_path, capsys):
+    # The acceptance scenario: a worker's lease lapsed in the database itself.
+    s = SQLiteTaskStore(tmp_path / "state" / "rt.db", clock=ManualClock())  # clock in the past
+    s.migrate()
+    s.enqueue(make_contract(), "standard")
+    assert s.claim("w", 60, WIDE) is not None
+    s.close()
+    (tmp_path / "runtime.yaml").write_text(
+        "agents_dir: null\nservice: {store: {path: state/rt.db}}\n"
+    )
+    cfg = ["-c", str(tmp_path / "runtime.yaml")]
+    assert main(["status", *cfg]) == 1
+    capsys.readouterr()
+    assert main(["status", "--json", *cfg]) == 1
+    assert json.loads(capsys.readouterr().out)["expired_leases"] == 1
+
+
 def test_json_log_lines():
     rec = logging.LogRecord("crowsnest", logging.INFO, __file__, 1, "hello %s", ("world",), None)
     line = json.loads(_JsonFormatter().format(rec))

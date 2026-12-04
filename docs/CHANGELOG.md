@@ -16,6 +16,8 @@
 - The independent reviewer receives canonical deliverables, the text of artifacts and the checks already passed.
 - Evaluations apply operator policy except model review. Mock-only cases also skip policy-required checks.
 - `deterministic_checks: false` never disables structural checks (it never did; now documented).
+### Fixed
+- **`status --json` exit code (P6-01).** It exited 0 when attention was needed (expired leases, uncertain actions or publish failures). Both output formats now return the same exit code: 1 when attention is needed.
 ### Schema
 - No database migrations. Result, checkpoint and evaluation report models gain optional fields.
 

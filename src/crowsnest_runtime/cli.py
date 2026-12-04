@@ -454,9 +454,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         stats = store.stats()
     finally:
         store.close()
+    # One exit status for both output formats: monitors read it, not the text (P6-01).
+    attention = stats["uncertain_actions"] or stats["publish_failures"] or stats["expired_leases"]
+    exit_code = 1 if attention else 0
     if args.json:
         _out(json.dumps(stats, indent=2))
-        return 0
+        return exit_code
     tasks = ", ".join(f"{k} {v}" for k, v in stats["tasks"].items() if v) or "none"
     _out(f"tasks:              {tasks}")
     _out(f"oldest queued:      {stats['oldest_queued_seconds']:.0f}s")
@@ -467,8 +470,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     lag = stats["publish_lag"]
     _out(f"backbone lag:       {'not publishing' if lag is None else f'{lag} event(s)'}")
     _out(f"publish failures:   {stats['publish_failures']}")
-    attention = stats["uncertain_actions"] or stats["publish_failures"] or stats["expired_leases"]
-    return 1 if attention else 0
+    return exit_code
 
 
 def cmd_prune(args: argparse.Namespace) -> int:
