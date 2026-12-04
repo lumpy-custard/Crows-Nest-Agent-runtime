@@ -278,7 +278,14 @@ class AgentRuntime:
         unknown = sorted(c for c in wanted if self._checks is None or c not in self._checks)
         if unknown:
             raise reject("unknown_check", f"check(s) {unknown} are not registered")
-        checks = [(self._checks.get(c), params) for c, params in wanted.items()]  # type: ignore[union-attr]
+        # The operator's parameter rules bound what the task may choose (ADR-44).
+        checks = []
+        for check_id, supplied in wanted.items():
+            spec = self._checks.get(check_id)  # type: ignore[union-attr]
+            try:
+                checks.append((spec, spec.resolve_params(supplied)))
+            except ValueError as exc:
+                raise reject("invalid_check_params", str(exc)) from None
         if (checks or any(d.is_file for d in contract.deliverables)) and self._environment is None:
             raise reject(
                 "environment_unavailable",

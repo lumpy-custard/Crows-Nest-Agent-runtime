@@ -98,7 +98,10 @@ cases:
         summary as JSON to /out/reconciliation_summary.json (json.dump of the
         values it computed), and write a short Markdown report to
         /out/reconciliation_report.md that states the three totals and lists every
-        discrepancy with its invoice id and type. Return the two file paths.
+        discrepancy with its invoice id and type. In the report, label the totals
+        "Total invoiced", "Total received" and "Net difference", and write every
+        amount with two decimals and its sign: a negative amount starts with a
+        minus sign (for example -250.00). Return the two file paths.
       deliverables:
         - name: reconciliation_summary
           kind: structured

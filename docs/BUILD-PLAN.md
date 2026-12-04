@@ -13,6 +13,13 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 4.2 status (validation integrity)
+Implemented (ADR-44) after the Phase 4.1 acceptance run found two financial integrity defects (P4.1-01, P4.1-02; work packages VAL-11 to VAL-14).
+- **Report figures** are bound to their fields and checked with their sign.
+- **Check parameters** are declared and bounded by the operator, and enforced at admission. The reference check compares exact cents and has no tolerance.
+- **Regression tests:** `tests/test_validation_integrity.py`.
+- **Separate work:** reviewer protocol and competency (REV-01 to REV-03) is assessed on its own. Deterministic report rendering from canonical results (ART-01) is a future enhancement.
+
 ### Phase 4.1 status (result integrity)
 Implemented (ADR-43) after the Phase 4 acceptance run found that results were checked for shape, not truth (findings P4-01 to P4-04, work packages VAL-01 to VAL-10).
 - **File deliverables** are read, checked, hashed and kept by the runtime. A structured deliverable is the file's content.

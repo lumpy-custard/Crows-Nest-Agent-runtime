@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results
+## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2: validation integrity
 ### Added
 - **File deliverables.** `kind: artifact` (with `media_type`) and `kind: structured`. The runtime reads the file itself, rejects links, paths outside `/out`, non-regular, empty, oversized, non-UTF-8 and invalid JSON/CSV files, applies the schema to the content, and keeps an integrity-hashed copy. `Result.artifacts` is the manifest.
 - **Canonical structured results.** A structured deliverable is the content of the JSON file the agent's code wrote.
@@ -16,6 +16,13 @@
 - The independent reviewer receives canonical deliverables, the text of artifacts and the checks already passed.
 - Evaluations apply operator policy except model review. Mock-only cases also skip policy-required checks.
 - `deterministic_checks: false` never disables structural checks (it never did; now documented).
+### Added (Phase 4.2, ADR-44)
+- **Operator-bounded check parameters.** `checks[].params` declares each parameter a task may pass: `type`, `required`, `default`, `fixed`, `enum`, `pattern`, `max_length`, `minimum`, `maximum`. Parameters are enforced at admission and closed by default. A task can tighten a bound, never loosen it. Violations reject the task with `invalid_check_params`.
+- **Regression tests** for P4.1-01 and P4.1-02 in `tests/test_validation_integrity.py`.
+### Changed (Phase 4.2)
+- **Reference check: report figures are bound and signed (P4.1-01).** Each total is checked wherever it is stated with its label. Table amounts are read by column header for their own invoice. Signs, accounting negatives and shortfall/surplus words are enforced.
+- **Reference check: exact cents, no tolerance (P4.1-02).** It no longer accepts a `tolerance` parameter, and it refuses any parameter it does not know, failing closed. Re-pinned.
+- A policy-required check whose required parameters are missing is refused at admission (`invalid_check_params`) instead of failing validation afterwards.
 ### Fixed
 - **`status --json` exit code (P6-01).** It exited 0 when attention was needed (expired leases, uncertain actions or publish failures). Both output formats now return the same exit code: 1 when attention is needed.
 ### Schema

@@ -151,7 +151,18 @@ class LocalCheckBackend(FakeBackend):
         return ExecResult(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
 
 
+def _shipped_param_rules() -> dict[str, Any]:
+    """The parameter rules the shipped example registers for the reference check."""
+    import yaml
+
+    from crowsnest_runtime.config.loader import CheckParamConfig
+
+    [entry] = yaml.safe_load((EXAMPLE / "runtime.yaml").read_text())["checks"]
+    return {n: CheckParamConfig.model_validate(r).rule() for n, r in entry["params"].items()}
+
+
 def _registry_with(path: Path = CHECK_DIR, **kw: Any) -> CheckRegistry:
+    kw.setdefault("params", _shipped_param_rules())
     reg = CheckRegistry()
     reg.add(
         CheckSpec(
@@ -562,7 +573,14 @@ def test_check_without_its_data_fails_closed(workspaces):
     contract = _contract(
         validation_policy={"max_correction_cycles": 0, "checks": [{"id": CHECK, "params": {}}]}
     )
-    result, *_ = _run(workspaces, [*_writes(), _final()], contract=contract)
+    # The operator's rules make the data required: refused before any work (ADR-44).
+    result, *_ = _run(workspaces, [plan()], contract=contract)
+    assert result.failure_report.reason == "invalid_check_params"
+    assert "'invoices' is required" in result.failure_report.detail
+    # Without such rules the check itself cannot judge, and validation fails closed.
+    result, *_ = _run(
+        workspaces, [*_writes(), _final()], contract=contract, checks=_registry_with(params={})
+    )
     assert result.failure_report.reason == "validation_unavailable"
     assert "cannot load source data" in result.failure_report.detail
 
@@ -590,8 +608,8 @@ def test_policy_required_checks_cannot_be_avoided(workspaces):
         policy=_policy(checks=(CHECK,)),
     )
     assert result.status is TaskStatus.FAILED
-    # Without the task's parameters the required check cannot judge: fail closed.
-    assert result.failure_report.reason == "validation_unavailable"
+    # Without the task's parameters the required check cannot judge: refused (ADR-44).
+    assert result.failure_report.reason == "invalid_check_params"
     # And with the risk class alone, likewise.
     result, *_ = _run(
         workspaces,
