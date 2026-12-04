@@ -3,23 +3,34 @@
 An operator-registered deterministic validator for the live reconciliation
 task. It knows the business rules; the generic runtime does not. It
 independently recomputes the reconciliation from the source CSV files and tests
-the agent's result against it:
+the agent's result against it. Every amount is compared in exact cents: there
+is no tolerance, and no parameter can loosen a comparison (ADR-44).
 
 - totals (invoiced, received, net) equal the recomputed figures;
 - internal arithmetic: net = received - invoiced, every row's difference =
   received - invoiced, and the row differences sum to the net difference;
 - the discrepancy list has exactly the right invoices (none invented, none
   missing, none listed twice) with the right type and amounts;
-- the Markdown report agrees with the summary: every discrepancy appears with
-  its type, no invoice id appears that is not in the data, and the totals are
-  stated.
+- the Markdown report agrees with the source data, figure by figure:
+  - every discrepancy appears with its type, and no invoice id appears that is
+    not in the data;
+  - each total is stated, and every statement of it is bound to its label and
+    carries the right sign ("-282.75", "(282.75)" and "282.75 shortfall" are
+    negative; "+282.75" and "282.75 surplus" are positive; a bare amount is
+    positive);
+  - amounts in a discrepancy table are read by column header and must equal
+    that invoice's invoiced, received or (signed) difference figure; amounts
+    on a prose line about an invoice must be one of its figures or a total,
+    and a sign or shortfall/surplus word must agree with its difference.
 
 Reads the protocol input on stdin and prints one JSON verdict. Parameters:
 
     invoices / payments: "<shared workspace id>/<file>.csv"
     summary: deliverable name of the summary (default reconciliation_summary)
     report: deliverable name of the Markdown report (optional)
-    tolerance: allowed absolute difference in currency units (default 0.005)
+
+Any other parameter (for example a tolerance) means the check was configured
+for a different contract: it refuses to judge, so validation fails closed.
 """
 
 from __future__ import annotations
@@ -28,7 +39,7 @@ import csv
 import json
 import re
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import PurePosixPath
 
 TYPES = ("underpaid", "overpaid", "unpaid", "duplicate_payment", "unknown_invoice")
@@ -40,6 +51,7 @@ REPORT_WORDS = {
     "unknown_invoice": ("unknown", "no invoice", "orphan", "unmatched"),
 }
 CENT = Decimal("0.01")
+PARAMS = frozenset({"invoices", "payments", "summary", "report"})
 
 
 def money(value: object) -> Decimal:
@@ -49,6 +61,12 @@ def money(value: object) -> Decimal:
         return Decimal(str(value).replace(",", "").replace("$", "").strip())
     except InvalidOperation:
         raise ValueError(f"{value!r} is not an amount") from None
+
+
+def cents(value: object) -> Decimal:
+    """An amount as exact cents. JSON floats such as 17273.350000000002 (binary
+    rounding in the agent's code) become 17273.35; nothing wider is forgiven."""
+    return money(value).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
 def shared_file(shared: dict[str, str], ref: str) -> str:
@@ -96,22 +114,22 @@ def expected_reconciliation(invoices_path: str, payments_path: str):
     return totals, rows, set(invoiced) | set(received)
 
 
-def check_summary(summary, totals, expected, tol, findings):
+def check_summary(summary, totals, expected, findings):
     if not isinstance(summary, dict):
         findings.append("the summary is not an object")
         return
     for key, want in totals.items():
         try:
-            got = money(summary.get(key))
+            got = cents(summary.get(key))
         except ValueError:
             findings.append(f"{key} is missing or not a number")
             continue
-        if abs(got - want) > tol:
+        if got != want:
             findings.append(f"{key} is {got}; the source data gives {want}")
     try:
-        net = money(summary.get("net_difference"))
-        rec, inv = money(summary.get("total_received")), money(summary.get("total_invoiced"))
-        if abs((rec - inv) - net) > tol:
+        net = cents(summary.get("net_difference"))
+        rec, inv = cents(summary.get("total_received")), cents(summary.get("total_invoiced"))
+        if rec - inv != net:
             findings.append(
                 f"net_difference {net} is not total_received - total_invoiced ({rec - inv})"
             )
@@ -134,13 +152,13 @@ def check_summary(summary, totals, expected, tol, findings):
         seen[inv] = row
         try:
             r_inv, r_rec, r_diff = (
-                money(row.get(k)) for k in ("invoiced_amount", "received_amount", "difference")
+                cents(row.get(k)) for k in ("invoiced_amount", "received_amount", "difference")
             )
         except ValueError as exc:
             findings.append(f"{inv}: {exc}")
             continue
         row_sum += r_diff
-        if abs((r_rec - r_inv) - r_diff) > tol:
+        if r_rec - r_inv != r_diff:
             findings.append(
                 f"{inv}: difference {r_diff} is not received - invoiced ({r_rec - r_inv})"
             )
@@ -149,13 +167,12 @@ def check_summary(summary, totals, expected, tol, findings):
             continue
         if row.get("type") != want["type"]:
             findings.append(f"{inv} is classified {row.get('type')!r}; it is {want['type']}")
-        for key, label in (
-            ("invoiced", "invoiced_amount"),
-            ("received", "received_amount"),
-            ("difference", "difference"),
+        for key, label, got in (
+            ("invoiced", "invoiced_amount", r_inv),
+            ("received", "received_amount", r_rec),
+            ("difference", "difference", r_diff),
         ):
-            got = money(row.get(label))
-            if abs(got - want[key]) > tol:
+            if got != want[key]:
                 findings.append(f"{inv}: {label} is {got}; the source data gives {want[key]}")
     invented = sorted(set(seen) - set(expected))
     if invented:
@@ -164,8 +181,8 @@ def check_summary(summary, totals, expected, tol, findings):
     if missing:
         findings.append(f"discrepancies missing from the summary: {', '.join(missing)}")
     try:
-        net = money(summary.get("net_difference"))
-        if abs(row_sum - net) > tol:
+        net = cents(summary.get("net_difference"))
+        if row_sum != net:
             findings.append(
                 f"discrepancy differences sum to {row_sum}, but net_difference is {net}"
             )
@@ -173,9 +190,202 @@ def check_summary(summary, totals, expected, tol, findings):
         pass
 
 
-def amount_forms(value: Decimal) -> tuple[str, ...]:
-    plain = f"{abs(value):.2f}"
-    return (plain, f"{abs(value):,.2f}")
+# --- report: every figure bound to its field, with its sign -----------------------
+
+INVOICE_ID = re.compile(r"\b[A-Z]{2,5}-\d{3,}\b")
+# An amount has exactly two decimals, so invoice numbers and counts are not amounts.
+# Negative: "-1.00", "−1.00" (minus sign), "–1.00" (en dash), "-$1.00",
+# "$-1.00", "(1.00)". Positive: "+1.00" or a bare amount. Percentages are not amounts.
+AMOUNT = re.compile(
+    r"(?<![\w.$])(?P<open>\(\s*)?(?P<sign>[-+−–])?(?:A?\$|AUD ?)?"
+    r"(?P<sign2>[-+−–])?(?P<num>\d{1,3}(?:,\d{3})+|\d+)\.(?P<dec>\d{2})(?!\d|\.\d|\s*%)"
+    r"(?P<close>\s*\))?"
+)
+# Direction words. Classification words (underpaid, overpaid) are left out: they
+# name a type, and the type is checked on its own.
+NEGATIVE_WORDS = re.compile(r"\b(shortfall|deficit|short|underpayment|owing)\b")
+POSITIVE_WORDS = re.compile(r"\b(surplus|excess|overpayment|in credit)\b")
+TOTAL_LABELS = {
+    "total_invoiced": r"total\s+invoiced|invoiced\s+total|total\s+(?:invoices?|billed)\b",
+    "total_received": r"total\s+received|received\s+total|total\s+(?:payments?|paid)\b",
+    "net_difference": r"net\s+(?:difference|variance|position|balance)|overall\s+difference",
+}
+TOTAL_LABEL = re.compile("|".join(f"(?P<{k}>{v})" for k, v in TOTAL_LABELS.items()))
+COLUMN_FIELDS = (
+    # Column header -> discrepancy field. Order matters: "invoice id" is not "invoiced".
+    ("id", re.compile(r"^(invoice|invoice\s*(id|no\.?|number|#)|id)$")),
+    ("difference", re.compile(r"diff|variance|net|shortfall|over\s*/\s*under")),
+    ("invoiced", re.compile(r"invoiced|invoice\s+(amount|total|value)|billed")),
+    ("received", re.compile(r"received|paid|payments?")),
+)
+TOTAL_FOR_COLUMN = {
+    "invoiced": "total_invoiced",
+    "received": "total_received",
+    "difference": "net_difference",
+}
+
+
+class Amount:
+    def __init__(self, m: re.Match) -> None:
+        self.text = m.group(0).strip()
+        self.magnitude = Decimal(m.group("num").replace(",", "") + "." + m.group("dec"))
+        sign = m.group("sign") or m.group("sign2")
+        if m.group("open") and m.group("close"):
+            self.explicit = -1
+        elif sign in ("-", "−", "–"):
+            self.explicit = -1
+        elif sign == "+":
+            self.explicit = 1
+        else:
+            self.explicit = 0
+
+    def signed(self, context: str) -> tuple[Decimal | None, str | None]:
+        """The value, signed by its own sign or else by a shortfall/surplus word in
+        ``context``. Returns (None, reason) when the sign and the words disagree."""
+        neg = bool(NEGATIVE_WORDS.search(context))
+        pos = bool(POSITIVE_WORDS.search(context))
+        if self.explicit and self.magnitude:
+            if (self.explicit < 0 and pos and not neg) or (self.explicit > 0 and neg and not pos):
+                word = "surplus" if self.explicit < 0 else "shortfall"
+                return None, f"{self.text} is signed one way but described as a {word}"
+            return self.magnitude * self.explicit, None
+        if neg and not pos:
+            return -self.magnitude, None
+        return self.magnitude, None
+
+
+def amounts(text: str) -> list[Amount]:
+    return [Amount(m) for m in AMOUNT.finditer(text)]
+
+
+def _cells(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _column_field(header: str) -> str | None:
+    h = re.sub(r"[*_`]", "", header).strip().lower()
+    if TOTAL_LABEL.search(h):
+        return None
+    for name, pattern in COLUMN_FIELDS:
+        if pattern.search(h):
+            return name
+    return None
+
+
+def _total_label(text: str) -> str | None:
+    m = TOTAL_LABEL.search(text.lower())
+    return m.lastgroup if m else None
+
+
+class ReportCheck:
+    def __init__(self, totals, expected, findings) -> None:
+        self.totals = totals
+        self.expected = expected
+        self.findings = findings
+        self.stated: set[str] = set()
+
+    # One statement of a total: compare its signed value exactly.
+    def total(self, key: str, amount: Amount, context: str) -> None:
+        self.stated.add(key)
+        value, problem = amount.signed(context.lower())
+        want = self.totals[key]
+        if problem:
+            self.findings.append(f"the report's {key}: {problem}; the source data gives {want}")
+        elif value != want:
+            self.findings.append(
+                f"the report states {key} as {amount.text} ({value}); the source data gives {want}"
+            )
+
+    def row_field(self, inv: str, field: str, amount: Amount, context: str) -> None:
+        want = self.expected[inv][field]
+        value, problem = amount.signed(context.lower())
+        if problem:
+            self.findings.append(f"the report's {inv} {field}: {problem}; it is {want}")
+        elif value != want:
+            self.findings.append(
+                f"the report states the {field} of {inv} as {amount.text} ({value}); "
+                f"the source data gives {want}"
+            )
+
+    def direction(self, inv: str, text: str) -> None:
+        diff = self.expected[inv]["difference"]
+        low = text.lower()
+        if diff < 0 and POSITIVE_WORDS.search(low) and not NEGATIVE_WORDS.search(low):
+            self.findings.append(
+                f"the report describes {inv} as a surplus; its difference is {diff}"
+            )
+        if diff > 0 and NEGATIVE_WORDS.search(low) and not POSITIVE_WORDS.search(low):
+            self.findings.append(
+                f"the report describes {inv} as a shortfall; its difference is {diff}"
+            )
+
+    def table(self, rows: list[list[str]]) -> None:
+        header, body = rows[0], rows[1:]
+        if body and all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in body[0] if c):
+            body = body[1:]
+        columns = [_column_field(h) for h in header]
+        header_totals = [_total_label(h) for h in header]
+        for cells in body:
+            line = " | ".join(cells)
+            ids = [i for i in INVOICE_ID.findall(line) if i in self.expected]
+            if len(ids) == 1:
+                inv = ids[0]
+                self.direction(inv, line)
+                for field, cell in zip(columns, cells, strict=False):
+                    if field in ("invoiced", "received", "difference"):
+                        for a in amounts(cell)[:1]:
+                            self.row_field(inv, field, a, cell)
+                continue
+            if ids:
+                continue
+            label = _total_label(cells[0]) if cells else None
+            if label:  # | Net difference | -282.75 | shortfall |
+                rest = " | ".join(cells[1:])
+                for a in amounts(rest)[:1]:
+                    self.total(label, a, rest)
+                continue
+            if cells and re.match(r"^\W*total\b", cells[0].lower()):  # | Total | ... |
+                for field, cell in zip(columns, cells, strict=False):
+                    key = TOTAL_FOR_COLUMN.get(field or "")
+                    if key:
+                        for a in amounts(cell)[:1]:
+                            self.total(key, a, cell)
+                continue
+            for key, cell in zip(header_totals, cells, strict=False):  # totals as columns
+                if key:
+                    for a in amounts(cell)[:1]:
+                        self.total(key, a, cell)
+
+    def prose(self, line: str) -> None:
+        # Totals: the first amount after each label, up to the next label.
+        labels = list(TOTAL_LABEL.finditer(line.lower()))
+        for n, m in enumerate(labels):
+            end = labels[n + 1].start() if n + 1 < len(labels) else len(line)
+            segment = line[m.end() : end]
+            for a in amounts(segment)[:1]:
+                self.total(m.lastgroup, a, segment)
+        # Invoices: every amount on the line is one of their figures or a total.
+        ids = sorted({i for i in INVOICE_ID.findall(line) if i in self.expected})
+        if not ids or labels:
+            return
+        if len(ids) == 1:
+            self.direction(ids[0], line)
+        magnitudes = {abs(v) for v in self.totals.values()}
+        signed = set(self.totals.values())
+        for inv in ids:
+            figures = [self.expected[inv][k] for k in ("invoiced", "received", "difference")]
+            magnitudes |= {abs(v) for v in figures}
+            signed |= set(figures)
+        for a in amounts(line):
+            if a.magnitude not in magnitudes:
+                self.findings.append(
+                    f"the report gives {a.text} for {', '.join(ids)}; "
+                    "it is not one of its figures in the source data"
+                )
+            elif a.explicit and a.magnitude and a.magnitude * a.explicit not in signed:
+                self.findings.append(
+                    f"the report gives {a.text} for {', '.join(ids)}; the sign is wrong"
+                )
 
 
 def check_report(text: str, totals, expected, known_ids, findings):
@@ -188,13 +398,24 @@ def check_report(text: str, totals, expected, known_ids, findings):
         words = REPORT_WORDS[want["type"]]
         if not any(w in ln for ln in hits for w in words):
             findings.append(f"the report does not describe {inv} as {want['type']}")
-    mentioned = set(re.findall(r"\b[A-Z]{2,5}-\d{3,}\b", text))
+    mentioned = set(INVOICE_ID.findall(text))
     invented = sorted(m for m in mentioned if m.startswith("INV-") and m not in known_ids)
     if invented:
         findings.append(f"the report names invoices not in the data: {', '.join(invented)}")
+
+    rc = ReportCheck(totals, expected, findings)
+    table: list[list[str]] = []
+    for raw in [*text.splitlines(), ""]:
+        if raw.strip().startswith("|"):
+            table.append(_cells(raw))
+            continue
+        if table:
+            rc.table(table)
+            table = []
+        rc.prose(raw)
     for key, value in totals.items():
-        if not any(form in text for form in amount_forms(value)):
-            findings.append(f"the report does not state {key} ({value})")
+        if key not in rc.stated:
+            findings.append(f"the report does not state {key} ({value}) with its label")
 
 
 def main() -> int:
@@ -203,8 +424,14 @@ def main() -> int:
     shared = request.get("shared", {})
     deliverables = request.get("deliverables", {})
     findings: list[str] = []
+    unknown = sorted(set(params) - PARAMS)
+    if unknown:
+        # Configured for a different contract (or an attempt to loosen it): no verdict.
+        print(
+            f"unknown parameter(s) {unknown}; amounts are compared in exact cents", file=sys.stderr
+        )
+        return 2
     try:
-        tol = money(params.get("tolerance", "0.005"))
         totals, expected, known = expected_reconciliation(
             shared_file(shared, params.get("invoices", "")),
             shared_file(shared, params.get("payments", "")),
@@ -217,7 +444,7 @@ def main() -> int:
     if summary_entry is None:
         findings.append("the summary deliverable is missing")
     else:
-        check_summary(summary_entry.get("value"), totals, expected, tol, findings)
+        check_summary(summary_entry.get("value"), totals, expected, findings)
     report_name = params.get("report")
     if report_name:
         entry = deliverables.get(report_name)

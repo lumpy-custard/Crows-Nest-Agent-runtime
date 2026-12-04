@@ -23,6 +23,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    StringConstraints,
     ValidationError,
     field_validator,
     model_validator,
@@ -213,6 +214,51 @@ class ValidationConfig(_Strict):
     agents: dict[str, AgentValidationConfig] = Field(default_factory=dict)
 
 
+class CheckParamConfig(_Strict):
+    """The operator's rule for one check parameter (ADR-44). A task may choose a
+    value only within it; ``fixed`` values cannot be changed at all.
+    """
+
+    type: Literal["string", "decimal", "integer", "boolean"] = "string"
+    required: bool = False
+    default: Any = None
+    fixed: Any = None
+    enum: list[Any] | None = None
+    pattern: str | None = None
+    # Decimal strings ("0.005") avoid binary floating point in bounds.
+    minimum: str | int | None = None
+    maximum: str | int | None = None
+    max_length: int = Field(default=1_000, ge=1, le=100_000)
+
+    def rule(self):
+        from decimal import Decimal, InvalidOperation
+
+        from ..validation.checks import ParamRule
+
+        def bound(v: str | int | None) -> Decimal | None:
+            if v is None:
+                return None
+            try:
+                d = Decimal(str(v))
+            except InvalidOperation:
+                raise ValueError(f"{v!r} is not a decimal bound") from None
+            if not d.is_finite():
+                raise ValueError(f"{v!r} is not a finite bound")
+            return d
+
+        return ParamRule(
+            type=self.type,
+            required=self.required,
+            default=self.default,
+            fixed=self.fixed,
+            enum=None if self.enum is None else tuple(self.enum),
+            pattern=self.pattern,
+            minimum=bound(self.minimum),
+            maximum=bound(self.maximum),
+            max_length=self.max_length,
+        )
+
+
 class CheckConfig(_Strict):
     """A registered deterministic validator (ADR-43). Its code is pinned by digest:
     ``crowsnest-runtime checks digest <path>`` prints the value for ``sha256``.
@@ -228,6 +274,23 @@ class CheckConfig(_Strict):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     image: str | None = None
     timeout_seconds: int = Field(default=60, ge=1, le=1_800)
+    # The parameters tasks may pass and their bounds (ADR-44). A check that
+    # declares none accepts none.
+    params: dict[
+        Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*$", max_length=64)],
+        CheckParamConfig,
+    ] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _valid_param_rules(self) -> CheckConfig:
+        from ..validation.checks import CheckRegistryError
+
+        for name, p in self.params.items():
+            try:
+                p.rule()
+            except (CheckRegistryError, ValueError) as exc:
+                raise ValueError(f"params.{name}: {exc}") from None
+        return self
 
 
 class ExecutionConfig(_Strict):
@@ -700,6 +763,7 @@ def _load_checks(runtime: RuntimeConfig, base: Path):
                     description=c.description,
                     image=c.image,
                     timeout_s=c.timeout_seconds,
+                    params={n: p.rule() for n, p in c.params.items()},
                 )
             )
         except (CheckRegistryError, CheckUnavailable, OSError) as exc:

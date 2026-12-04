@@ -24,8 +24,16 @@ checks:
     description: Recomputes the reconciliation from the source CSVs and checks summary and report.
     path: checks/reconciliation
     command: [python3, /check/check.py]
-    sha256: 880569240872ed9c1ea5481ee445e16d3df0559e6672268022c536ab60b06f5c
+    sha256: 17bb718709b0e348cc3fe33eb218fb686e5cd4a77175f49a72bd8599faa17376
     timeout_seconds: 60
+    # What a task may choose (ADR-44): which data to reconcile and which
+    # deliverables to read. Nothing else, so no task can loosen a comparison:
+    # amounts are compared in exact cents and there is no tolerance to set.
+    params:
+      invoices: {required: true, pattern: '[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.csv', max_length: 200}
+      payments: {required: true, pattern: '[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.csv', max_length: 200}
+      summary: {default: reconciliation_summary, pattern: '[a-z][a-z0-9_]*', max_length: 64}
+      report: {pattern: '[a-z][a-z0-9_]*', max_length: 64}
 
 validation:
   # Independent reviewer (a validator-role definition, activated like any other).

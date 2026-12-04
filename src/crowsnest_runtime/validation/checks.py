@@ -16,7 +16,8 @@ Protocol (version 1). Input on stdin::
     {"protocol": 1,
      "check": {"id": "...", "version": 1},
      "task_id": "...",
-     "params": {...},                       # from the task contract
+     "params": {...},                       # task values, checked against the
+                                            # operator's declared rules
      "deliverables": {
         "<name>": {"kind": "value", "value": ...},
         "<name>": {"kind": "structured", "value": <parsed JSON>,
@@ -31,6 +32,12 @@ Output on stdout, exit code 0::
 
 Anything else (non-zero exit, timeout, invalid output) means the check could not
 give a verdict, and validation fails closed.
+
+Parameters (ADR-44). The operator declares the parameters each check accepts and
+the bounds on them. A task may only choose values within those bounds: it can
+select inputs and tighten a bound, never loosen what the operator set. A check
+that declares no parameters accepts none. ``resolve_params`` applies the rules
+when the task is admitted.
 """
 
 from __future__ import annotations
@@ -38,10 +45,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..core.ports import CheckRun, CheckUnavailable, ValidationEnvironment
 
@@ -52,6 +62,148 @@ MAX_FINDING_CHARS = 500
 
 class CheckRegistryError(ValueError):
     pass
+
+
+class CheckParamsError(ValueError):
+    """Task parameters for a check break the operator's rules (ADR-44)."""
+
+
+ParamType = Literal["string", "decimal", "integer", "boolean"]
+MAX_PARAM_STRING = 1_000
+
+
+@dataclass(frozen=True)
+class ParamRule:
+    """What the operator allows for one check parameter (ADR-44).
+
+    - ``fixed``: the operator's value. A task may omit it or repeat it, never change it.
+    - ``default``: used when the task omits the parameter.
+    - ``minimum`` / ``maximum`` (decimal, integer): inclusive bounds. A task can
+      choose a stricter value inside them, never one outside.
+    - ``enum``, ``pattern`` (string, matched in full), ``max_length``.
+    """
+
+    type: ParamType = "string"
+    required: bool = False
+    default: Any = None
+    fixed: Any = None
+    enum: tuple[Any, ...] | None = None
+    pattern: str | None = None
+    minimum: Decimal | None = None
+    maximum: Decimal | None = None
+    max_length: int = MAX_PARAM_STRING
+
+    def __post_init__(self) -> None:
+        if self.fixed is not None and self.default is not None:
+            raise CheckRegistryError("a parameter cannot have both fixed and default")
+        if self.type not in ("decimal", "integer") and (
+            self.minimum is not None or self.maximum is not None
+        ):
+            raise CheckRegistryError("minimum and maximum apply to decimal and integer only")
+        if self.pattern is not None:
+            if self.type != "string":
+                raise CheckRegistryError("pattern applies to string parameters only")
+            try:
+                re.compile(self.pattern)
+            except re.error as exc:
+                raise CheckRegistryError(f"invalid pattern: {exc}") from None
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise CheckRegistryError("minimum is greater than maximum")
+        # The operator's own values must satisfy the operator's own rules.
+        for label, value in (("fixed", self.fixed), ("default", self.default)):
+            if value is not None:
+                try:
+                    self.normalise(value)
+                except CheckParamsError as exc:
+                    raise CheckRegistryError(f"{label} value: {exc}") from None
+        if self.enum is not None:
+            for value in self.enum:
+                try:
+                    self.normalise(value, check_enum=False)
+                except CheckParamsError as exc:
+                    raise CheckRegistryError(f"enum value: {exc}") from None
+
+    def normalise(self, value: Any, *, check_enum: bool = True) -> Any:
+        """Type-check and bound-check ``value``; decimals become canonical strings."""
+        if self.type == "boolean":
+            if not isinstance(value, bool):
+                raise CheckParamsError("must be true or false")
+            out: Any = value
+        elif self.type == "integer":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise CheckParamsError("must be an integer")
+            self._bounds(Decimal(value))
+            out = value
+        elif self.type == "decimal":
+            if isinstance(value, bool) or not isinstance(value, int | float | str):
+                raise CheckParamsError("must be a decimal number")
+            try:
+                number = Decimal(str(value).strip())
+            except InvalidOperation:
+                raise CheckParamsError("must be a decimal number") from None
+            if not number.is_finite():
+                raise CheckParamsError("must be a finite decimal number")
+            self._bounds(number)
+            out = format(number.normalize(), "f")
+        else:
+            if not isinstance(value, str):
+                raise CheckParamsError("must be a string")
+            if len(value) > self.max_length:
+                raise CheckParamsError(f"is longer than {self.max_length} characters")
+            if self.pattern is not None and re.fullmatch(self.pattern, value) is None:
+                raise CheckParamsError("does not match the operator's pattern")
+            out = value
+        if check_enum and self.enum is not None:
+            allowed = [self.normalise(v, check_enum=False) for v in self.enum]
+            if out not in allowed:
+                raise CheckParamsError(f"must be one of {allowed}")
+        return out
+
+    def _bounds(self, number: Decimal) -> None:
+        if self.minimum is not None and number < self.minimum:
+            raise CheckParamsError(f"is below the operator minimum {self.minimum}")
+        if self.maximum is not None and number > self.maximum:
+            raise CheckParamsError(f"is above the operator maximum {self.maximum}")
+
+
+def resolve_params(
+    check_id: str, rules: Mapping[str, ParamRule], supplied: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The parameters a check runs with: the task's values under the operator's rules.
+
+    Raises ``CheckParamsError`` naming every problem: an undeclared parameter, a
+    value of the wrong type or outside its bounds, an attempt to change a fixed
+    value, or a required parameter that is missing.
+    """
+    problems: list[str] = []
+    out: dict[str, Any] = {}
+    for name in sorted(set(supplied) - set(rules)):
+        problems.append(f"{name!r} is not a parameter the operator allows for this check")
+    for name, rule in sorted(rules.items()):
+        if rule.fixed is not None:
+            fixed = rule.normalise(rule.fixed)
+            if name in supplied:
+                try:
+                    given = rule.normalise(supplied[name], check_enum=False)
+                except CheckParamsError:
+                    given = None
+                if given != fixed:
+                    problems.append(f"{name!r} is fixed by the operator")
+                    continue
+            out[name] = fixed
+            continue
+        if name in supplied:
+            try:
+                out[name] = rule.normalise(supplied[name])
+            except CheckParamsError as exc:
+                problems.append(f"{name!r} {exc}")
+        elif rule.default is not None:
+            out[name] = rule.normalise(rule.default)
+        elif rule.required:
+            problems.append(f"{name!r} is required")
+    if problems:
+        raise CheckParamsError(f"check {check_id}: " + "; ".join(problems))
+    return out
 
 
 def directory_digest(path: Path) -> str:
@@ -97,6 +249,11 @@ class CheckSpec:
     description: str = ""
     image: str | None = None
     timeout_s: float = 60
+    # Parameter name -> the operator's rule. Undeclared parameters are refused.
+    params: Mapping[str, ParamRule] = field(default_factory=dict, hash=False)
+
+    def resolve_params(self, supplied: Mapping[str, Any]) -> dict[str, Any]:
+        return resolve_params(self.id, self.params, supplied)
 
     def verify(self) -> None:
         actual = directory_digest(self.code_dir)
