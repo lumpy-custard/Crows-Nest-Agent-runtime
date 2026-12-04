@@ -18,6 +18,7 @@ Implemented (ADR-44) after the Phase 4.1 acceptance run found two financial inte
 - **Report figures** are bound to their fields and checked with their sign.
 - **Check parameters** are declared and bounded by the operator, and enforced at admission. The reference check compares exact cents and has no tolerance.
 - **Regression tests:** `tests/test_validation_integrity.py`.
+- **Phase 4.3 (P4.2-01, VAL-15/16):** parameters that select what a check covers are fixed by the operator. The reference check always reads both the summary and the report; a summary-only workflow needs its own authorised check.
 - **Separate work:** reviewer protocol and competency (REV-01 to REV-03) is assessed on its own. Deterministic report rendering from canonical results (ART-01) is a future enhancement.
 
 ### Phase 4.1 status (result integrity)

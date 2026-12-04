@@ -26,14 +26,17 @@ checks:
     command: [python3, /check/check.py]
     sha256: 17bb718709b0e348cc3fe33eb218fb686e5cd4a77175f49a72bd8599faa17376
     timeout_seconds: 60
-    # What a task may choose (ADR-44): which data to reconcile and which
-    # deliverables to read. Nothing else, so no task can loosen a comparison:
-    # amounts are compared in exact cents and there is no tolerance to set.
+    # What a task may choose (ADR-44): only which data to reconcile. Nothing
+    # else, so no task can loosen a comparison: amounts are compared in exact
+    # cents and there is no tolerance to set. The deliverables it checks are
+    # fixed: a task can neither redirect the check nor drop the report from it
+    # by omitting a parameter (P4.2-01). A summary-only workflow would need its
+    # own registered check, with its own policy.
     params:
       invoices: {required: true, pattern: '[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.csv', max_length: 200}
       payments: {required: true, pattern: '[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.csv', max_length: 200}
-      summary: {default: reconciliation_summary, pattern: '[a-z][a-z0-9_]*', max_length: 64}
-      report: {pattern: '[a-z][a-z0-9_]*', max_length: 64}
+      summary: {fixed: reconciliation_summary}
+      report: {fixed: report_path}
 
 validation:
   # Independent reviewer (a validator-role definition, activated like any other).

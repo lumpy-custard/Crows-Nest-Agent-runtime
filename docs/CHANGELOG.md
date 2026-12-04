@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2: validation integrity
+## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2–4.3: validation integrity
 ### Added
 - **File deliverables.** `kind: artifact` (with `media_type`) and `kind: structured`. The runtime reads the file itself, rejects links, paths outside `/out`, non-regular, empty, oversized, non-UTF-8 and invalid JSON/CSV files, applies the schema to the content, and keeps an integrity-hashed copy. `Result.artifacts` is the manifest.
 - **Canonical structured results.** A structured deliverable is the content of the JSON file the agent's code wrote.
@@ -23,6 +23,8 @@
 - **Reference check: report figures are bound and signed (P4.1-01).** Each total is checked wherever it is stated with its label. Table amounts are read by column header for their own invoice. Signs, accounting negatives and shortfall/surplus words are enforced.
 - **Reference check: exact cents, no tolerance (P4.1-02).** It no longer accepts a `tolerance` parameter, and it refuses any parameter it does not know, failing closed. Re-pinned.
 - A policy-required check whose required parameters are missing is refused at admission (`invalid_check_params`) instead of failing validation afterwards.
+### Fixed (Phase 4.3, ADR-44 amendment)
+- **Report validation could be dropped (P4.2-01).** The shipped reference check let a task omit or redirect its `report` and `summary` parameters, so a required check could pass without reading the report. Both are now fixed by the operator (`fixed: reconciliation_summary`, `fixed: report_path`); a task chooses only its source data. Regression tests cover omitted, redirected and missing deliverables, and a separately authorised summary-only profile.
 ### Fixed
 - **`status --json` exit code (P6-01).** It exited 0 when attention was needed (expired leases, uncertain actions or publish failures). Both output formats now return the same exit code: 1 when attention is needed.
 ### Schema
