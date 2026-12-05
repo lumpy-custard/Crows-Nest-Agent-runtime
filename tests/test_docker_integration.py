@@ -224,7 +224,14 @@ def test_checks_run_isolated_and_see_only_evidence(env, tmp_path):
 def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
     from pathlib import Path
 
-    from crowsnest_runtime.validation.checks import CheckSpec, directory_digest, run_check
+    from crowsnest_runtime.core.ports import InputRequest
+    from crowsnest_runtime.validation.checks import (
+        CheckSpec,
+        InputRule,
+        ParamRule,
+        directory_digest,
+        run_check,
+    )
 
     root = Path(__file__).resolve().parents[1] / "examples" / "live-reconciliation"
     wm = WorkspaceManager(tmp_path / "ws")
@@ -235,9 +242,10 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
     code = tmp_path / "check"
     shutil.copytree(root / "checks" / "reconciliation", code)
     provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE)
+    task_id = f"t-{uuid.uuid4().hex[:8]}"
     e = provider.provision(
         EnvironmentRequest(
-            task_id=f"t-{uuid.uuid4().hex[:8]}",
+            task_id=task_id,
             attempt_id=uuid.uuid4().hex,
             shared_workspaces=(("recon", "read"),),
         )
@@ -249,6 +257,19 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
             digest=directory_digest(code),
             code_dir=code,
             command=("python3", "/check/check.py"),
+            params={
+                "invoices": ParamRule(input=InputRule()),
+                "payments": ParamRule(input=InputRule()),
+                "summary": ParamRule(),
+                "scope": ParamRule(),
+            },
+        )
+        records = e.snapshot_inputs(
+            task_id,
+            [
+                InputRequest(workspace="recon", path="invoices.csv"),
+                InputRequest(workspace="recon", path="payments.csv"),
+            ],
         )
         invented = {
             "total_invoiced": 19348.09,
@@ -278,6 +299,7 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
             deliverables={"reconciliation_summary": {"kind": "value", "value": invented}},
             shared=["recon"],
             cycle=0,
+            inputs={r.ref: r for r in records},
         )
         assert not verdict.passed
         assert any("sum to 300" in f for f in verdict.findings)
@@ -349,3 +371,53 @@ def test_mandatory_report_coverage_end_to_end_in_real_workers(tmp_path, report_o
     else:
         assert result.status is TaskStatus.FAILED
         assert any("net_difference as 2,074.74" in i for i in result.outstanding_issues)
+
+
+def test_agent_cannot_modify_a_read_only_input_and_checks_see_only_the_snapshot(tmp_path):
+    # ADR-46 in real containers: the agent's attempt to change the source fails, the
+    # input snapshot lives outside its mounts, and a check sees /inputs, not /shared.
+    from pathlib import Path
+
+    from crowsnest_runtime.core.ports import CheckRun, InputRequest
+
+    root = Path(__file__).resolve().parents[1] / "examples" / "live-reconciliation"
+    wm = WorkspaceManager(tmp_path / "ws")
+    shared = wm.root / "shared" / "recon"
+    shared.mkdir()
+    shutil.copy(root / "data" / "payments.csv", shared / "payments.csv")
+    original = (shared / "payments.csv").read_bytes()
+    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, command_timeout_s=20)
+    task_id = f"t-{uuid.uuid4().hex[:8]}"
+    e = provider.provision(
+        EnvironmentRequest(
+            task_id=task_id, attempt_id=uuid.uuid4().hex, shared_workspaces=(("recon", "read"),)
+        )
+    )
+    try:
+        [record] = e.snapshot_inputs(
+            task_id, [InputRequest(workspace="recon", path="payments.csv")]
+        )
+        out = sh(
+            e,
+            "echo 'PAY-9,INV-9999,2026-10-31,100.00' >> /shared/recon/payments.csv; "
+            "rm -f /shared/recon/payments.csv; ls / ; ls /shared/recon",
+        )
+        assert (shared / "payments.csv").read_bytes() == original
+        assert "inputs" not in out["stdout"].split()  # the snapshot is not mounted
+        code = tmp_path / "probe"
+        code.mkdir()
+        (code / "probe.sh").write_text("ls /inputs; ls /shared 2>&1 || true\n")
+        res = e.run_check(
+            CheckRun(
+                check_id="probe",
+                version=1,
+                code_dir=str(code),
+                command=("sh", "/check/probe.sh"),
+                stdin="{}",
+                cycle=0,
+                snapshot_inputs=True,
+            )
+        )
+        assert record.file in res.stdout and "recon" not in res.stdout
+    finally:
+        e.close()

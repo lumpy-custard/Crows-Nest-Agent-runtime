@@ -5,6 +5,8 @@ Layout under the configured root::
     tasks/<task_id>/<attempt_id>/work   scratch, read-write, deleted on close
     tasks/<task_id>/<attempt_id>/out    authorised outputs, read-write, retained
     shared/<workspace_id>               shared task workspaces, by explicit grant
+    inputs/<task_id>                    snapshots of authoritative validation inputs
+                                        (ADR-46); never mounted into an agent worker
 
 Workers only ever see directories created here. All paths are resolved and
 checked to stay inside the root, so ids cannot escape it.
@@ -46,6 +48,7 @@ class WorkspaceManager:
         self._root = Path(root).resolve()
         (self._root / "tasks").mkdir(parents=True, exist_ok=True, mode=0o700)
         (self._root / "shared").mkdir(parents=True, exist_ok=True, mode=0o700)
+        (self._root / "inputs").mkdir(parents=True, exist_ok=True, mode=0o700)
 
     @property
     def root(self) -> Path:
@@ -62,6 +65,15 @@ class WorkspaceManager:
         if not _ID.match(value):
             raise WorkspaceError(f"invalid {kind} {value!r}")
         return value
+
+    def inputs_dir(self, task_id: str) -> Path:
+        """Where a task's input snapshots live (ADR-46). Not created here, and never
+        a symbolic link (which could redirect snapshots elsewhere)."""
+        path = self._root / "inputs" / self._check_id("task id", task_id)
+        if path.is_symlink():
+            raise WorkspaceError(f"{path} is a symbolic link")
+        self._inside(path.parent)
+        return path
 
     def create(
         self,

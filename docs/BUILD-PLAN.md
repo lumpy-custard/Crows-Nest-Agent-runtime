@@ -13,6 +13,12 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 4.4 status (validation source integrity)
+Implemented (ADR-46) after the Phase 4.3 acceptance run showed that an agent with write access could change the source data its result was then validated against (P4.3-01; work packages VAL-20 to VAL-24).
+- **Protected inputs:** operators declare authoritative inputs; their workspaces must be granted read-only.
+- **Snapshots:** taken before the agent's first step and kept outside every agent mount. They are bound to the task by hash, re-verified and reused across retries and recovery, and are what checks judge.
+- **Regression tests:** `tests/test_source_integrity.py`, including the corrected mutation fixture and recovery, concurrency, replacement and deletion cases.
+
 ### Phase 4.3 status (mandatory validation coverage)
 Implemented (ADR-45) after the Phase 4.2 acceptance run found that a required check could pass without examining the report (P4.2-01; work packages VAL-15 to VAL-19).
 - **Operator-fixed coverage:** parameters that select what a check examines are fixed and bound to deliverables, which must be declared, required and verified files at admission.

@@ -78,6 +78,7 @@ def validate_candidate(
     env: ValidationEnvironment | None,
     checks: list[tuple[CheckSpec, dict[str, Any]]],
     cycle: int,
+    inputs: dict[str, Any] | None = None,
 ) -> PipelineResult:
     out = PipelineResult(passed=False)
 
@@ -162,6 +163,7 @@ def validate_candidate(
                     deliverables=for_checks,
                     shared=shared,
                     cycle=cycle,
+                    inputs=inputs,
                 )
             except CheckUnavailable as exc:
                 out.malfunction = str(exc)

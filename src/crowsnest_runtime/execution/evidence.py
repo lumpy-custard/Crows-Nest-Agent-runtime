@@ -50,9 +50,11 @@ class Captured:
     sha256: str
 
 
-def read_output_file(out_dir: Path, relative: PurePosixPath, max_bytes: int) -> Captured:
+def read_output_file(
+    out_dir: Path, relative: PurePosixPath, max_bytes: int, *, shown_prefix: str = "/out"
+) -> Captured:
     """Read ``out_dir/relative`` safely. Every failure is a :class:`FileRejected`."""
-    shown = f"/out/{relative}"
+    shown = f"{shown_prefix}/{relative}"
     flags_dir = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fds: list[int] = []
     try:

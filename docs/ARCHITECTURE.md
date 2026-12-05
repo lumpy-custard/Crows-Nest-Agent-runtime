@@ -113,13 +113,14 @@ Containers are disposable; reconstruct from pinned image, durable checkpoints an
 - Crows Nest service capabilities (such as Librarian retrieval, or memory proposals staged in Librarian) are gated tools. Each call is Broker-authorised and invoked in the task's trace.
 - Credentials come from Vault-rendered files or the environment. mTLS identity comes from configured certificate files.
 
-## Validation and approvals (ADR-39, ADR-43, ADR-44, ADR-45)
+## Validation and approvals (ADR-39, ADR-43, ADR-44, ADR-45, ADR-46)
 - **Results are verified by the runtime, never taken on the model's word.** Each candidate passes, in order:
   1. Deliverable checks: presence, nothing undeclared, schemas.
   2. File checks. The runtime opens `artifact` and `structured` deliverables itself: no links, only inside `/out`, regular files only, within size, format-checked. It hashes each file and copies it out of the worker's reach. A structured deliverable is the file's content.
   3. Registered checks: operator code pinned by digest. Each runs in a fresh worker with no network, seeing only the evidence copies, the task's shared data and its own code.
 - **Check parameters are bounded by the operator.** Each check declares the parameters a task may pass, with types, bounds and fixed values. Anything else rejects the task at admission. A task can select its inputs and tighten a bound, never loosen the standard (ADR-44).
 - **Mandatory coverage.** Requiring a check to run is not enough: it must cover what the operator mandates. Parameters that select what a check examines are fixed and bound to deliverables. Those deliverables must be declared, required and verified files when the task is admitted. A pass counts only if the check confirms, by evidence hash, every deliverable it had to examine. Effective parameters and coverage are kept as evidence. Reduced coverage needs a separately registered profile required by policy (ADR-45).
+- **Source integrity.** An agent cannot change the evidence its own work is validated against. Operators declare a check's authoritative inputs, and their workspaces must be granted read-only. Before the agent's first step the runtime snapshots them (no links, size-limited) to `inputs/<task_id>/`, which no agent worker mounts, and binds them to the task by hash. Later attempts re-verify and reuse them. Checks with inputs see only those snapshots (`/inputs`), never the live `/shared` (ADR-46).
 - **Required checks.** Risk classes and per-agent rules can require checks and review; tasks cannot remove them. A check that cannot give a verdict fails validation closed. Every pass is kept as validation evidence.
 - **Independent review.** After those checks, independent review runs when the risk class asks for it. The reviewer is a validator-role agent run as a separate child task. It has no tools, sees the candidate as untrusted data, and answers in a strict verdict schema. If review is unavailable, the task fails.
 - Deficiencies drive bounded correction cycles.

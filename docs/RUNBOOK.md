@@ -84,10 +84,12 @@ Suggested pilot starting point, for review:
 | Setting | Days | Why |
 |---|---|---|
 | `checkpoints_days` | 7 | Transcripts are only needed to resume, and finished tasks cannot resume. |
-| `outputs_days` | 30 | Worker outputs and result files. |
+| `outputs_days` | 30 | Worker outputs, input snapshots (ADR-46) and result files. Snapshots are kept until the task finishes, whatever the window. |
 | `events_days` | 90 | The audit journal. Keep it long enough for incident review. |
 | `tasks_days` | 180 | The task record, result and action ledger. |
 | `inbox_days` | 30 | Must exceed Backbone's redelivery window. |
+
+**Input snapshots (ADR-46).** Tasks whose checks declare authoritative inputs keep a copy of each input under `<workspace_root>/inputs/<task_id>/` (mode 0700, files 0600, readable only by the runtime user). Disk use per task is at most the sum of its inputs, each bounded by the check rule's `max_bytes`. Estimate it as concurrent and retained tasks × input size. A task failing with `input_unavailable` means a source was missing, unsafe (a link, not a regular file, empty, too large) or writable through another grant, or that a snapshot taken by an earlier attempt was missing or altered. Do not repair snapshots by hand: they are evidence. Investigate, then resubmit the task.
 
 ## 6. Backup and restore
 - **Back up:** `crowsnest-runtime backup <new file>`. This is safe while running and checks integrity.

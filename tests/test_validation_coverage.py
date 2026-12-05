@@ -572,7 +572,15 @@ def _check_directly(tmp_path: Path, mutate) -> subprocess.CompletedProcess:
                 "sha256": hashlib.sha256(REPORT.encode()).hexdigest(),
             },
         },
-        "shared": {"r": str(shared)},
+        "shared": {},
+        "inputs": {
+            name: {
+                "ref": f"r/{name}.csv",
+                "file": str(shared / f"{name}.csv"),
+                "sha256": hashlib.sha256((shared / f"{name}.csv").read_bytes()).hexdigest(),
+            }
+            for name in ("invoices", "payments")
+        },
     }
     mutate(payload, tmp_path)
     return subprocess.run(

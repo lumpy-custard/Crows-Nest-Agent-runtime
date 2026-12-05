@@ -224,6 +224,25 @@ class FileRejected(Exception):
     """
 
 
+class InputUnavailable(Exception):
+    """An authoritative validation input could not be captured, or its snapshot no
+    longer matches what was captured (ADR-46). The task cannot be validated: it
+    fails closed, before (or instead of) any acceptance.
+    """
+
+
+class InputRequest(_Port):
+    """One authoritative validation input to snapshot before the agent runs (ADR-46)."""
+
+    workspace: str
+    path: str
+    max_bytes: int = Field(default=50_000_000, ge=1)
+
+    @property
+    def ref(self) -> str:
+        return f"{self.workspace}/{self.path}"
+
+
 class CheckUnavailable(Exception):
     """A registered check could not run or produced no usable verdict.
 
@@ -254,6 +273,9 @@ class CheckRun(_Port):
     cycle: int
     timeout_s: float = 60
     max_output: int = 200_000
+    # Mount the task's input snapshots at /inputs instead of the live /shared
+    # workspaces (ADR-46): set for checks that declare authoritative inputs.
+    snapshot_inputs: bool = False
 
 
 class CheckRunResult(_Port):
@@ -279,6 +301,13 @@ class ValidationEnvironment(Protocol):
     def run_check(self, run: CheckRun) -> CheckRunResult:
         """Run a check; raises :class:`CheckUnavailable` if it cannot run."""
         ...
+
+    # Optional (ADR-46), detected rather than required so existing environments keep
+    # working; a task with authoritative inputs fails closed without it:
+    #
+    #   def snapshot_inputs(self, task_id: str, requests: list[InputRequest]) -> list[InputRecord]
+    #       Capture (first attempt) or re-verify (later attempts) the task's inputs.
+    #       Raises InputUnavailable.
 
 
 @runtime_checkable

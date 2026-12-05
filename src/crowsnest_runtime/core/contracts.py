@@ -327,6 +327,21 @@ class ArtifactRecord(_Contract):
     media_type: str
 
 
+class InputRecord(_Contract):
+    """An authoritative validation input, captured by the runtime before the agent
+    ran (ADR-46). ``retained`` is the snapshot, relative to the execution workspace
+    root, outside anything an agent worker mounts; checks read it at ``/inputs/<file>``.
+    """
+
+    ref: str  # "<workspace id>/<relative path>" as the task named it
+    workspace: str
+    path: str
+    file: str  # snapshot file name under /inputs
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    bytes: int = Field(ge=0)
+    retained: str
+
+
 class CoveredDeliverable(_Contract):
     """A deliverable a check says it examined, and the hash of the copy it read (ADR-45)."""
 
@@ -358,6 +373,8 @@ class ValidationRecord(_Contract):
     stages: tuple[str, ...] = ()
     deficiencies: tuple[str, ...] = ()
     artifacts: tuple[ArtifactRecord, ...] = ()
+    # The input snapshots the checks judged against (ADR-46).
+    inputs: tuple[InputRecord, ...] = ()
     checks: tuple[CheckOutcome, ...] = ()
     reviewer: str | None = None
 

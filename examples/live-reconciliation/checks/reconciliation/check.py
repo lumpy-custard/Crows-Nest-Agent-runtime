@@ -25,7 +25,10 @@ is no tolerance, and no parameter can loosen a comparison (ADR-44).
 
 Reads the protocol input on stdin and prints one JSON verdict. Parameters:
 
-    invoices / payments: "<shared workspace id>/<file>.csv"
+    invoices / payments: "<shared workspace id>/<file>.csv", declared by the operator
+                         as authoritative inputs: the check reads the runtime's
+                         snapshot (``inputs``), taken before the agent ran and
+                         verified by hash, never the live workspace (ADR-46)
     summary: deliverable name of the summary (required)
     report: deliverable name of the Markdown report (required, unless scope is
             summary_only)
@@ -51,7 +54,6 @@ import json
 import re
 import sys
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import PurePosixPath
 
 TYPES = ("underpaid", "overpaid", "unpaid", "duplicate_payment", "unknown_invoice")
 REPORT_WORDS = {
@@ -97,11 +99,21 @@ def cents(value: object) -> Decimal:
     return money(value).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def shared_file(shared: dict[str, str], ref: str) -> str:
-    workspace, _, name = ref.partition("/")
-    if workspace not in shared or not name or ".." in PurePosixPath(name).parts:
-        raise ValueError(f"parameter {ref!r} does not name a file in a granted workspace")
-    return f"{shared[workspace]}/{name}"
+def input_file(inputs: dict, name: str) -> str:
+    """The snapshot of an authoritative input (ADR-46), verified against its hash.
+
+    Never the live shared workspace: the agent could have changed that.
+    """
+    entry = inputs.get(name)
+    if not isinstance(entry, dict):
+        raise CannotJudge(f"input {name!r} was not captured by the runtime")
+    path, want = entry.get("file"), entry.get("sha256")
+    if not isinstance(path, str) or not path.startswith("/") or not isinstance(want, str):
+        raise CannotJudge(f"input {name!r} has no snapshot file and hash")
+    with open(path, "rb") as fh:
+        if hashlib.sha256(fh.read()).hexdigest() != want:
+            raise CannotJudge(f"input {name!r} does not match its recorded hash")
+    return path
 
 
 def expected_reconciliation(invoices_path: str, payments_path: str):
@@ -457,7 +469,6 @@ def main() -> int:
 
 def judge(request: dict) -> int:
     params = request.get("params", {})
-    shared = request.get("shared", {})
     deliverables = request.get("deliverables", {})
     findings: list[str] = []
     checked: list[dict] = []
@@ -475,10 +486,10 @@ def judge(request: dict) -> int:
         raise CannotJudge("the report parameter is required unless scope is summary_only")
     if scope == "summary_only" and report_name is not None:
         raise CannotJudge("a summary_only check takes no report parameter")
+    inputs = request.get("inputs", {})
     try:
         totals, expected, known = expected_reconciliation(
-            shared_file(shared, params.get("invoices", "")),
-            shared_file(shared, params.get("payments", "")),
+            input_file(inputs, "invoices"), input_file(inputs, "payments")
         )
     except (OSError, KeyError, ValueError) as exc:
         raise CannotJudge(f"cannot load source data: {exc}") from None

@@ -5,16 +5,19 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from ..core.contracts import InputRecord
 from ..core.ports import (
     CapturedFile,
     CheckRun,
     CheckRunResult,
     CheckUnavailable,
     EnvironmentRequest,
+    InputRequest,
     ToolProvider,
 )
 from .evidence import normalise_output_path, read_output_file, store_copy
 from .files import WorkspaceFiles
+from .inputs import InputStore
 from .spec import BackendError, ExecutionBackend, Mount, ResourceLimits, WorkerHandle, WorkerSpec
 from .terminal import TerminalTool
 from .workspace import TaskWorkspace, WorkspaceManager
@@ -46,6 +49,7 @@ class ContainerEnvironment:
         self._spec = spec
         self._closed = False
         self._checks_run = 0
+        self._inputs_dir = None
         self.retained_outputs: list[str] = []
 
     @property
@@ -83,8 +87,17 @@ class ContainerEnvironment:
             content=captured.content,
         )
 
+    def snapshot_inputs(self, task_id: str, requests: list[InputRequest]) -> list[InputRecord]:
+        """Capture or re-verify the task's authoritative validation inputs (ADR-46)."""
+        store = InputStore(self._workspaces)
+        records = store.snapshot(task_id, requests, self._workspace.shared)
+        self._inputs_dir = store.directory(task_id)
+        return records
+
     def run_check(self, run: CheckRun) -> CheckRunResult:
         """Run a registered check in a fresh worker that sees only evidence and inputs."""
+        if run.snapshot_inputs and self._inputs_dir is None:
+            raise CheckUnavailable(f"check {run.check_id}: the task's inputs were not captured")
         evidence = self._evidence_dir(run.cycle)
         evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._checks_run += 1
@@ -94,10 +107,15 @@ class ContainerEnvironment:
                 Mount(source=evidence, target="/evidence", read_only=True),
                 Mount(source=run.code_dir, target="/check", read_only=True),
             ]
-            mounts += [
-                Mount(source=s.path, target=f"/shared/{s.workspace_id}", read_only=True)
-                for s in self._workspace.shared
-            ]
+            if run.snapshot_inputs:
+                # Authoritative inputs: the snapshot taken before the agent ran, never
+                # the live workspaces the agent (or anyone else) could have changed.
+                mounts.append(Mount(source=self._inputs_dir, target="/inputs", read_only=True))
+            else:
+                mounts += [
+                    Mount(source=s.path, target=f"/shared/{s.workspace_id}", read_only=True)
+                    for s in self._workspace.shared
+                ]
             spec = WorkerSpec(
                 name=f"cn-chk-{attempt[:24]}-{run.cycle}-{self._checks_run}".lower(),
                 image=run.image or self._spec.image,
