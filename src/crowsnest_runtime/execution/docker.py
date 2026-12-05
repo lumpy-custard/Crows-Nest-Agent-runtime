@@ -7,10 +7,18 @@ shell). Hardening flags are applied unconditionally.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable, Sequence
 
-from .spec import BackendError, ExecResult, ExecutionBackend, WorkerHandle, WorkerSpec
+from .spec import (
+    BackendError,
+    DaemonIdentity,
+    ExecResult,
+    ExecutionBackend,
+    WorkerHandle,
+    WorkerSpec,
+)
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -133,6 +141,42 @@ class DockerBackend(ExecutionBackend):
         for worker_id in ids:
             self.destroy(WorkerHandle(worker_id=worker_id, name=worker_id))
         return ids
+
+    def daemon_identity(self) -> DaemonIdentity:
+        """The daemon's engine id and whether it runs rootless (ADR-47).
+
+        Asked afresh on every call: the runtime checks it before each worker it
+        starts. Anything but a clear answer is an error, never a rootful daemon.
+        """
+        proc = self._call(
+            [
+                self._docker,
+                "info",
+                "--format",
+                '{"id":{{json .ID}},"security_options":{{json .SecurityOptions}}}',
+            ]
+        )
+        try:
+            info = json.loads(proc.stdout) if proc.returncode == 0 else None
+        except ValueError:
+            info = None
+        options = info.get("security_options") if isinstance(info, dict) else None
+        daemon_id = info.get("id") if isinstance(info, dict) else None
+        # An unreachable daemon prints null fields (and the CLI may still exit 0).
+        if not isinstance(options, list) or not options:
+            detail = (proc.stderr or proc.stdout).strip()[:500]
+            raise BackendError(f"cannot reach the worker Docker daemon: {detail}")
+        if not isinstance(daemon_id, str) or not daemon_id.strip():
+            raise BackendError("the worker Docker daemon did not identify itself")
+        return DaemonIdentity(
+            daemon_id=daemon_id.strip(),
+            rootless=any("name=rootless" in str(o) for o in options),
+        )
+
+    def is_rootless(self) -> bool:
+        """Whether the daemon runs rootless: container root is then the runtime's
+        own unprivileged host user, not root on the host."""
+        return self.daemon_identity().rootless
 
     def destroy(self, handle: WorkerHandle) -> None:
         proc = self._call([self._docker, "rm", "--force", "--volumes", handle.worker_id])

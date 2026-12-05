@@ -1,0 +1,57 @@
+# Production configuration, Stage A: installed, not activated (ADR-47).
+#
+# Deployed by ansible-infra-Crows-Nest from the pinned release, mounted read-only
+# at /srv/agent-runtime/config. Paths are absolute host paths: workers are started
+# by the runtime user's rootless Docker daemon, which bind-mounts by host path, so
+# the state directory has the same path inside the runtime container and on the host.
+#
+# Stage A grants nothing:
+#   - no agent definitions (agents/ is empty), so no task could run;
+#   - the intake refuses every new task (accept_tasks: false) and maps no director;
+#   - no Backbone publisher, no Broker or Librarian capabilities, no credentials;
+#   - no model endpoint;
+#   - policy ceiling `read`: no side effects even if something were admitted.
+# Activation (Stage B onwards) is a new reviewed release of this file, not an
+# operational toggle.
+schema_version: 1
+
+policy:
+  max_side_effect: read
+  approval_at: prepare
+  denied_tools: []
+
+agents_dir: agents
+skills_dir: null
+registry: {source: files}
+
+execution:
+  backend: docker
+  daemon: rootless
+  image: crowsnest-runtime-worker:latest
+  workspace_root: /var/lib/crowsnest/services/agent-runtime/var/workspaces
+  command_timeout_seconds: 60
+  max_output_chars: 20000
+  limits: {cpus: 1, memory_mb: 1024, pids: 256, tmpfs_mb: 64}
+  input_evidence: {max_file_bytes: 104857600, max_total_bytes: 1073741824, max_files: 1000}
+
+credentials: {}
+models: []
+
+results_dir: /var/lib/crowsnest/services/agent-runtime/var/results
+
+service:
+  store: {backend: sqlite, path: /var/lib/crowsnest/services/agent-runtime/var/state/runtime.db}
+  max_concurrent: 2
+  reserved_for_directors: 1
+
+integration:
+  human_requests: false
+  # Health, readiness and metrics only. The container joins no shared network,
+  # so nothing outside it can reach this port.
+  intake:
+    host: 0.0.0.0
+    port: 8090
+    directors: {}
+    accept_tasks: false
+    accept_remote_answers: false
+    accept_remote_approvals: false

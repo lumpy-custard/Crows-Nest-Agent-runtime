@@ -31,10 +31,14 @@ def _image_present() -> bool:
     return r.returncode == 0
 
 
+ENABLED = os.environ.get("CROWSNEST_DOCKER_TESTS") == "1" and _image_present()
 pytestmark = pytest.mark.skipif(
-    os.environ.get("CROWSNEST_DOCKER_TESTS") != "1" or not _image_present(),
+    not ENABLED,
     reason="set CROWSNEST_DOCKER_TESTS=1 and build the worker image (make worker-image)",
 )
+# The suite runs against whichever daemon DOCKER_HOST names, rootful or rootless
+# (ADR-47); the runtime is told which, as an operator would tell it.
+DAEMON = ("rootless" if DockerBackend().is_rootless() else "rootful") if ENABLED else "rootful"
 
 
 @pytest.fixture
@@ -42,7 +46,9 @@ def env(tmp_path):
     wm = WorkspaceManager(tmp_path / "ws")
     (wm.root / "shared" / "ref").mkdir()
     (wm.root / "shared" / "ref" / "input.txt").write_text("reference")
-    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, command_timeout_s=20)
+    provider = ContainerEnvironmentProvider(
+        DockerBackend(), wm, image=IMAGE, daemon=DAEMON, command_timeout_s=20
+    )
     e = provider.provision(
         EnvironmentRequest(
             task_id=f"t-{uuid.uuid4().hex[:8]}",
@@ -63,7 +69,9 @@ def sh(env, command: str):
 def test_runs_as_non_root_without_capabilities(env):
     out = sh(env, "id -u; grep CapEff /proc/self/status")
     uid, cap = out["stdout"].split("\n")[:2]
-    assert uid != "0"
+    # Rootless: container root is the runtime's unprivileged host user (ADR-47; see
+    # test_worker_files_belong_to_the_runtime_user_on_either_daemon). Never host root.
+    assert uid == "0" if DAEMON == "rootless" else uid != "0"
     assert cap.split()[-1] == "0000000000000000"
 
 
@@ -94,9 +102,99 @@ def test_pid_limit_contains_fork_bomb(env):
     assert "Resource temporarily unavailable" in out["stdout"] or "fork" in out["stdout"].lower()
 
 
+@pytest.fixture
+def limited(tmp_path):
+    from crowsnest_runtime.execution.spec import ResourceLimits
+
+    provider = ContainerEnvironmentProvider(
+        DockerBackend(),
+        WorkspaceManager(tmp_path / "ws"),
+        image=IMAGE,
+        daemon=DAEMON,
+        command_timeout_s=30,
+        limits=ResourceLimits(cpus=0.5, memory_mb=128, pids=64),
+    )
+    e = provider.provision(
+        EnvironmentRequest(task_id=f"t-{uuid.uuid4().hex[:8]}", attempt_id=uuid.uuid4().hex)
+    )
+    yield e
+    e.close()
+
+
+def test_cpu_memory_and_pid_limits_are_applied_by_the_kernel(limited):
+    # cgroup v2 files inside the worker: the limits reach the kernel on either
+    # daemon (rootless needs cpu/memory/pids delegated to the runtime user).
+    out = sh(
+        limited, "cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max"
+    )
+    cpu, memory, pids = out["stdout"].split("\n")[:3]
+    assert cpu.split() == ["50000", "100000"]
+    assert int(memory) == 128 * 1024 * 1024
+    assert int(pids) == 64
+
+
+def test_cpu_limit_throttles_a_busy_loop(limited):
+    script = (
+        "import time\n"
+        "end = time.time() + 2\n"
+        "while time.time() < end: pass\n"
+        "print(open('/sys/fs/cgroup/cpu.stat').read())\n"
+    )
+    out = sh(limited, f'python3 -c "{script}"')
+    stat = dict(line.split() for line in out["stdout"].strip().splitlines())
+    assert int(stat["nr_throttled"]) > 0
+    # 2 s of wall time at half a CPU: well under 2 s of CPU time
+    assert int(stat["usage_usec"]) < 1_600_000
+
+
+def test_memory_limit_kills_a_runaway_allocation(limited):
+    out = sh(
+        limited, "python3 -c \"b = bytearray(512 * 1024 * 1024); print('allocated')\"; echo rc=$?"
+    )
+    assert "allocated" not in out["stdout"]
+    assert "rc=137" in out["stdout"] or "MemoryError" in out["stderr"] + out["stdout"]
+    events = sh(limited, "cat /sys/fs/cgroup/memory.events")["stdout"]
+    counts = dict(line.split() for line in events.strip().splitlines())
+    assert int(counts["oom_kill"]) >= 1 or "MemoryError" in out["stderr"] + out["stdout"]
+
+
+def test_no_host_paths_devices_or_privileges(env):
+    out = sh(
+        env,
+        "ls /home /root /etc/docker 2>&1 | head -3; echo ---;"
+        " ls /dev; echo ---; cat /proc/self/status | grep -E 'NoNewPrivs|Seccomp:'",
+    )
+    head, devices, status = out["stdout"].split("---")
+    assert "agent" not in head and "lukas" not in head
+    assert set(devices.split()) <= {
+        "console",
+        "core",
+        "fd",
+        "full",
+        "mqueue",
+        "null",
+        "ptmx",
+        "pts",
+        "random",
+        "shm",
+        "stderr",
+        "stdin",
+        "stdout",
+        "tty",
+        "urandom",
+        "zero",
+    }
+    assert "NoNewPrivs:\t1" in status
+    assert "Seccomp:\t2" in status
+    # mounting needs CAP_SYS_ADMIN, which every worker lacks
+    assert sh(env, "mount -t tmpfs none /mnt")["exit_code"] != 0
+
+
 def test_timeout_kills_command(tmp_path):
     wm = WorkspaceManager(tmp_path)
-    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, command_timeout_s=2)
+    provider = ContainerEnvironmentProvider(
+        DockerBackend(), wm, image=IMAGE, daemon=DAEMON, command_timeout_s=2
+    )
     e = provider.provision(EnvironmentRequest(task_id="t-timeout", attempt_id=uuid.uuid4().hex))
     try:
         out = sh(e, "sleep 30")
@@ -107,7 +205,7 @@ def test_timeout_kills_command(tmp_path):
 
 def test_worker_removed_and_outputs_kept(tmp_path):
     wm = WorkspaceManager(tmp_path)
-    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE)
+    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, daemon=DAEMON)
     attempt = uuid.uuid4().hex
     e = provider.provision(EnvironmentRequest(task_id="t-keep", attempt_id=attempt))
     sh(e, "echo result > /out/report.txt; echo junk > /workspace/tmp.txt")
@@ -134,7 +232,7 @@ def test_python_via_stdin(env):
 
 def test_stale_worker_of_same_task_is_reaped(tmp_path):
     wm = WorkspaceManager(tmp_path / "ws")
-    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE)
+    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, daemon=DAEMON)
     task_id = f"t-{uuid.uuid4().hex[:8]}"
 
     def workers() -> list[str]:
@@ -211,7 +309,7 @@ def test_checks_run_isolated_and_see_only_evidence(env, tmp_path):
     assert seen["out"] in (None, [])  # the agent's live outputs are not visible
     assert seen["workspace_files"] in (None, [])  # nor its scratch space
     assert seen["shared"] == "reference" and seen["evidence"] == "agent report"
-    assert seen["uid"] != 0
+    assert seen["uid"] == 0 if DAEMON == "rootless" else seen["uid"] != 0
     # The check worker is gone afterwards; only the agent's worker remains.
     out = subprocess.run(
         ["docker", "ps", "-a", "--filter", "label=io.crowsnest.runtime.role=check", "-q"],
@@ -242,7 +340,7 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
         shutil.copy(root / "data" / name, shared / name)
     code = tmp_path / "check"
     shutil.copytree(root / "checks" / "reconciliation", code)
-    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE)
+    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, daemon=DAEMON)
     task_id = str(uuid.uuid4())
     e = provider.provision(
         EnvironmentRequest(
@@ -353,7 +451,7 @@ def test_mandatory_report_coverage_end_to_end_in_real_workers(tmp_path, report_o
     rt = AgentRuntime(
         registry=reg,
         models=FixedModelRouter({MODEL: ScriptedModel([*_writes(report=report), _final()])}),
-        environment=ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE),
+        environment=ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, daemon=DAEMON),
         events=InMemoryEventSink(),
         clock=FixedClock(),
         global_policy=_policy(),
@@ -386,7 +484,9 @@ def test_agent_and_checks_work_on_the_same_immutable_input_snapshot(tmp_path):
     shared.mkdir()
     shutil.copy(root / "data" / "payments.csv", shared / "payments.csv")
     original = (shared / "payments.csv").read_bytes()
-    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, command_timeout_s=20)
+    provider = ContainerEnvironmentProvider(
+        DockerBackend(), wm, image=IMAGE, daemon=DAEMON, command_timeout_s=20
+    )
     task_id = str(uuid.uuid4())
     e = provider.provision(
         EnvironmentRequest(
@@ -435,3 +535,105 @@ def test_agent_and_checks_work_on_the_same_immutable_input_snapshot(tmp_path):
         assert "No such file" in res.stdout  # no /shared view for a check with inputs
     finally:
         e.close()
+
+
+def test_worker_files_belong_to_the_runtime_user_on_either_daemon(tmp_path):
+    # On a rootful daemon workers run as the runtime's own uid; on a rootless one as
+    # container root, which the daemon maps to that same unprivileged host user.
+    # Either way what a worker writes is the runtime's, and never host root's.
+    wm = WorkspaceManager(tmp_path / "ws")
+    provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, daemon=DAEMON)
+    e = provider.provision(
+        EnvironmentRequest(task_id=f"t-{uuid.uuid4().hex[:8]}", attempt_id=uuid.uuid4().hex)
+    )
+    try:
+        assert sh(e, "echo x > /out/owned.txt")["exit_code"] == 0
+        written = e.workspace.out / "owned.txt"
+        assert written.stat().st_uid == os.getuid() != 0
+    finally:
+        e.close()
+
+
+def test_a_wrongly_declared_daemon_runs_nothing(tmp_path):
+    from crowsnest_runtime.execution.spec import BackendError
+
+    wrong = "rootful" if DAEMON == "rootless" else "rootless"
+    provider = ContainerEnvironmentProvider(
+        DockerBackend(), WorkspaceManager(tmp_path / "ws"), image=IMAGE, daemon=wrong
+    )
+    with pytest.raises(BackendError, match="rootless"):
+        provider.provision(
+            EnvironmentRequest(task_id=f"t-{uuid.uuid4().hex[:8]}", attempt_id=uuid.uuid4().hex)
+        )
+
+
+# A second, different daemon (e.g. the rootful one while DOCKER_HOST names the
+# rootless one). Set CROWSNEST_DOCKER_ALT_HOST to its socket to run these.
+ALT_HOST = os.environ.get("CROWSNEST_DOCKER_ALT_HOST")
+
+
+class _Redirectable:
+    """Runs the docker CLI against whichever socket ``host`` currently names."""
+
+    def __init__(self) -> None:
+        self.host = os.environ.get("DOCKER_HOST")
+
+    def __call__(self, argv, **kwargs):
+        env = dict(os.environ)
+        if self.host:
+            env["DOCKER_HOST"] = self.host
+        else:
+            env.pop("DOCKER_HOST", None)
+        return subprocess.run(argv, env=env, **kwargs)
+
+
+def _request():
+    return EnvironmentRequest(task_id=f"t-{uuid.uuid4().hex[:8]}", attempt_id=uuid.uuid4().hex)
+
+
+@pytest.mark.skipif(not ALT_HOST, reason="set CROWSNEST_DOCKER_ALT_HOST to a second daemon")
+def test_a_socket_redirected_to_another_daemon_starts_no_worker(tmp_path):
+    from crowsnest_runtime.execution.spec import BackendError
+
+    runner = _Redirectable()
+    backend = DockerBackend(runner=runner)
+    provider = ContainerEnvironmentProvider(
+        backend, WorkspaceManager(tmp_path / "ws"), image=IMAGE, daemon=DAEMON
+    )
+    provider.provision(_request()).close()  # binds to the verified daemon
+    runner.host = ALT_HOST
+    names_before = subprocess.run(
+        ["docker", "ps", "-aq"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DOCKER_HOST": ALT_HOST},
+    ).stdout
+    with pytest.raises(
+        BackendError, match="refusing|changed since it was verified|daemon is rootless"
+    ):
+        provider.provision(_request())
+    names_after = subprocess.run(
+        ["docker", "ps", "-aq"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DOCKER_HOST": ALT_HOST},
+    ).stdout
+    assert names_after == names_before  # nothing was created on the other daemon
+    # Pointing back at the original daemon resumes work: the binding is to it.
+    runner.host = os.environ.get("DOCKER_HOST")
+    provider.provision(_request()).close()
+
+
+def test_an_unavailable_daemon_starts_no_worker_after_a_good_check(tmp_path):
+    from crowsnest_runtime.execution.spec import BackendError
+
+    runner = _Redirectable()
+    provider = ContainerEnvironmentProvider(
+        DockerBackend(runner=runner), WorkspaceManager(tmp_path / "ws"), image=IMAGE, daemon=DAEMON
+    )
+    provider.provision(_request()).close()
+    runner.host = f"unix://{tmp_path}/no-daemon.sock"
+    with pytest.raises(BackendError, match="cannot reach the worker Docker daemon"):
+        provider.provision(_request())
+    runner.host = os.environ.get("DOCKER_HOST")  # the same daemon back: work resumes
+    provider.provision(_request()).close()

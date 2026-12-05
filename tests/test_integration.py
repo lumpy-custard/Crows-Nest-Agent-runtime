@@ -297,6 +297,18 @@ def test_remote_approvals_are_off_by_default(intake, store):
     assert out.outcome == "rejected" and "disabled" in out.detail
 
 
+def test_installed_but_not_activated_intake_refuses_new_tasks(store):
+    # Stage A (ADR-47): the service runs, is healthy and publishes nothing new;
+    # director requests are refused before anything is queued.
+    handler = DeliveryHandler(store, IntakeConfig(directors=DIRECTORS, accept_tasks=False))
+    d = _delivery(TASK_REQUESTED, _task_payload())
+    out = handler.handle(d)
+    assert out.outcome == "rejected" and "intake is disabled" in out.detail
+    assert store.list_tasks() == []
+    [(_, event)] = store.events_after(0)
+    assert event.event_type == "request.rejected"
+
+
 def test_unrelated_event_types_are_ignored(intake, store):
     out = intake.handle(_delivery("librarian.claim.recorded", {}))
     assert out.outcome == "ignored" and store.list_tasks() == []

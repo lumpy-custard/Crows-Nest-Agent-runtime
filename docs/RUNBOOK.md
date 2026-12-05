@@ -2,7 +2,35 @@
 
 For the agent runtime running as the Crows Nest service `agent-runtime` (ADR-41, ADR-42). Commands assume `-c /srv/agent-runtime/config/runtime.yaml`. With compose, prefix them with `docker compose -f deploy/compose.yaml exec runtime crowsnest-runtime`.
 
-## 1. Install
+## 0. Production deployment (ansible-infra-Crows-Nest, ADR-47)
+In production, the infrastructure repository installs the runtime from a release pinned in its governed manifest. Do not follow section 1 by hand there.
+- **Two daemons.**
+    - The shared rootful daemon runs the `runtime` container from `deploy/compose.yaml`.
+    - The `agent-runtime` system user's own rootless daemon runs the workers.
+    - Only the rootless socket is mounted into the runtime (`RUNTIME_DOCKER_SOCKET`). Never mount the shared rootful socket.
+- **Paths.**
+    - State: `/var/lib/crowsnest/services/agent-runtime/var`, owned by `agent-runtime`, mode 0700. It has the same path inside the container.
+    - Configuration: `deploy/production/` from the release, read-only.
+- **Rootless host prerequisites:**
+    - subordinate uids and gids for `agent-runtime`;
+    - lingering enabled;
+    - `Delegate=cpu cpuset io memory pids` for user services;
+    - `slirp4netns` or `pasta`;
+    - the worker image built on the rootless daemon.
+- **Check the daemon.** `docker info --format '{{json .SecurityOptions}}'` (as the user) must contain `name=rootless`. The runtime checks this itself (`execution.daemon: rootless`) and runs no worker otherwise.
+- **Stage A (installed, not activated).**
+    - The configuration has no agents, models, credentials, publisher or capabilities.
+    - The intake refuses every task (`accept_tasks: false`).
+    - The container is healthy when `/ready` answers, and `crowsnest-runtime status` shows no tasks.
+
+  Moving to Stage B or later is a new reviewed runtime release and manifest pin, never an edit on the host.
+- **Commands.** In the container: `docker compose -f deploy/compose.yaml exec runtime crowsnest-runtime <command> -c /srv/agent-runtime/config/runtime.yaml`.
+- **SELinux.** The container runs with `label=disable`, because a confined container cannot connect to the rootless socket. Its other restrictions remain (ADR-47; security register SEC-01). Never set SELinux to permissive on the host to work around anything.
+- **"the worker Docker daemon changed since it was verified".** The runtime is bound to the first daemon it verified (its engine id), and starts no worker on another. Find out why the socket answers for a different daemon: was the user's Docker data root recreated, or was the socket redirected? Once the daemon is known to be the right one, restart the runtime container to bind to it.
+- **"cannot reach the worker Docker daemon".** Check the user service with `systemctl --user -M agent-runtime@ status docker`. Work resumes by itself when the same daemon is back.
+- **Monitoring.** No Prometheus, Grafana or Alertmanager is installed: a Crows Nest Monitoring Service is being built separately. Until it exists, watch `/ready`, `crowsnest-runtime status` and the JSON logs. `/metrics` stays in the standard Prometheus text format for that service to scrape.
+
+## 1. Install (single host, manual)
 1. **Create the user `agent-runtime`.** It owns these directories:
    - `/srv/agent-runtime/var`: state, results and workspaces; mode 0700.
    - `/srv/agent-runtime/backups`: mode 0700.
@@ -11,7 +39,7 @@ For the agent runtime running as the Crows Nest service `agent-runtime` (ADR-41,
 2. **Set up rootless Docker for that user** ([docs.docker.com/engine/security/rootless](https://docs.docker.com/engine/security/rootless/)). Then build the worker image as that user with `make worker-image`. Do not give the runtime a rootful Docker socket: that is root on the host.
 3. **Have Vault Agent render secrets** into `/run/agent-runtime/secrets`, mode 0600, owned by `agent-runtime`. Reference them in `credentials:` as `{file: /run/agent-runtime/secrets/<name>}`. The runtime refuses files that other users can read.
 4. **Choose a deployment:**
-   - **Container:** `make runtime-image`, then `docker compose -f deploy/compose.yaml up -d`. Set `RUNTIME_UID`/`RUNTIME_GID` to the owner of `/srv/agent-runtime`. Set `RUNTIME_INTAKE_BIND` to the address Backbone delivers to.
+   - **Container:** see section 0. `deploy/compose.yaml` needs `RUNTIME_UID`/`RUNTIME_GID` (the owner of the state directory) and `RUNTIME_DOCKER_SOCKET` (that user's rootless socket). Set `execution.daemon: rootless`.
    - **Host:** install into `/opt/agent-runtime/venv` (`pip install .`), then copy `deploy/systemd/agent-runtime.service` to `/etc/systemd/system/` and `systemctl enable --now agent-runtime`.
 5. **Run `crowsnest-runtime validate`.** Act on every `note:` and `warning:` before going live.
 6. **Schedule the daily jobs** (systemd timers or cron, as `agent-runtime`):

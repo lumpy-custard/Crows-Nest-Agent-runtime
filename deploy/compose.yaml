@@ -1,22 +1,40 @@
-# Pilot deployment of the runtime service (Phase 6, ADR-42). See docs/RUNBOOK.md.
+# Production deployment of the runtime service (ADR-42, ADR-47).
 #
-# Expected on the host:
-#   /srv/agent-runtime/config/runtime.yaml   configuration (with agents/ beside it)
-#   /srv/agent-runtime/var                   state DB, results and worker workspaces
-#   /run/agent-runtime/secrets               secret files rendered by Vault Agent (0600)
-#   $XDG_RUNTIME_DIR/docker.sock             rootless Docker socket (docker worker backend)
+# Deployed by ansible-infra-Crows-Nest from a pinned release: the governed
+# production manifest names this file, `compose build` builds the image from this
+# checkout, and the compose wrapper supplies the environment below. See
+# docs/RUNBOOK.md, "Production deployment".
 #
-# The var directory is mounted at the SAME path inside the container, because the
-# runtime asks the daemon to bind-mount task workspaces by host path.
-# Set RUNTIME_UID/RUNTIME_GID to the owner of those directories.
+# Two Docker daemons, never one:
+#   - the host's shared rootful daemon runs this container (like every service);
+#   - the runtime user's own ROOTLESS daemon runs the isolated workers. Only that
+#     socket is mounted here. The shared rootful socket is never given to the
+#     runtime: it would be root on the host.
+#
+# The state directory has the same path inside this container and on the host,
+# because the rootless daemon bind-mounts task workspaces by host path.
+#
+# Required environment (from the compose wrapper's env file):
+#   RUNTIME_UID, RUNTIME_GID   the agent-runtime system user owning the state dir
+#   RUNTIME_DOCKER_SOCKET      that user's rootless daemon socket,
+#                              e.g. /run/user/<uid>/docker.sock
 name: agent-runtime
 services:
   runtime:
-    image: crowsnest-agent-runtime:${RUNTIME_VERSION:-0.7.0}
-    user: "${RUNTIME_UID:-10001}:${RUNTIME_GID:-10001}"
+    build:
+      context: ..
+      dockerfile: docker/runtime.Dockerfile
+    image: crowsnest-agent-runtime:0.8.0
+    user: "${RUNTIME_UID:?RUNTIME_UID is required}:${RUNTIME_GID:?RUNTIME_GID is required}"
     read_only: true
     cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    security_opt:
+      - no-new-privileges:true
+      # SELinux confinement would stop this container connecting to the rootless
+      # daemon's socket (container_t cannot connectto the user's daemon). The
+      # container stays non-root, capability-free and read-only; the daemon it
+      # drives is unprivileged (ADR-47).
+      - label=disable
     tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
     restart: unless-stopped
     stop_grace_period: 2m
@@ -27,18 +45,15 @@ services:
       - -c
       - /srv/agent-runtime/config/runtime.yaml
       - --workers
-      - "${RUNTIME_WORKERS:-2}"
+      - "2"
       - --log-format
       - json
     volumes:
-      - /srv/agent-runtime/config:/srv/agent-runtime/config:ro
-      - /srv/agent-runtime/var:/srv/agent-runtime/var:rw
-      - /run/agent-runtime/secrets:/run/agent-runtime/secrets:ro
-      - ${XDG_RUNTIME_DIR:?rootless docker socket directory}/docker.sock:/run/docker.sock
-    ports:
-      # Backbone delivery endpoint. Bind to the address Backbone reaches, never to an
-      # untrusted interface: deliveries are unauthenticated (ADR-41).
-      - "${RUNTIME_INTAKE_BIND:-127.0.0.1}:8090:8090"
+      - ./production:/srv/agent-runtime/config:ro
+      - /var/lib/crowsnest/services/agent-runtime/var:/var/lib/crowsnest/services/agent-runtime/var:rw
+      - ${RUNTIME_DOCKER_SOCKET:?RUNTIME_DOCKER_SOCKET is required}:/run/docker.sock
+    # No published ports and no shared network in Stage A: nothing outside this
+    # container can reach the intake. Backbone delivery is added at activation.
     healthcheck:
       test:
         - CMD
@@ -48,6 +63,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 20s
     logging:
       driver: json-file
       options: {max-size: "20m", max-file: "5"}

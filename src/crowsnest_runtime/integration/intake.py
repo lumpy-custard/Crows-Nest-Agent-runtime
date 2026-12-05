@@ -59,6 +59,9 @@ class IntakeConfig(_Strict):
     path: str = "/v1/deliveries"
     # Backbone source service id -> director id it may act as.
     directors: dict[str, str] = Field(default_factory=dict)
+    # False: installed but not activated. New tasks are refused before anything is
+    # queued; health, readiness and metrics stay up (ADR-47).
+    accept_tasks: bool = True
     accept_remote_approvals: bool = False
     accept_remote_answers: bool = True
     max_body_bytes: int = Field(default=1_000_000, ge=1_024, le=20_000_000)
@@ -171,6 +174,8 @@ class DeliveryHandler:
         director = self._director(delivery)
         kind = delivery.event_type
         if kind == TASK_REQUESTED:
+            if not self._cfg.accept_tasks:
+                raise _Rejected("task intake is disabled by the operator")
             req = _parse(TaskRequest, delivery.payload)
             contract = req.contract
             if contract.director_id != director:

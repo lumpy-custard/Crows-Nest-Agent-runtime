@@ -63,7 +63,9 @@
    - The global policy limits (budgets, approval thresholds).
 
 ## Pilot host checklist (operations)
-- [ ] Rootless Docker for `agent-runtime`; worker image built; `make test-docker` passes on the host.
+- [ ] Rootless Docker for `agent-runtime` with cgroup controller delegation, and the worker image built on it. `make test-docker` passes on the host with `DOCKER_HOST` set to that daemon (ADR-47: the suite runs on either daemon).
+- [ ] The production host's SELinux allows the runtime container (`label=disable`) to reach the rootless socket, and nothing else changes. Needs the platform owner's approval (ADR-47).
+- [ ] Stage A verified: container healthy, intake refuses tasks, `status` shows no tasks.
 - [ ] Vault Agent renders secrets to `/run/agent-runtime/secrets` with mode 0600; mTLS certificates for Backbone are in place.
 - [ ] `crowsnest-runtime validate` shows no warnings, and its notes have been read.
 - [ ] `make load-profile` re-baselined on the host and recorded in SLO.md.

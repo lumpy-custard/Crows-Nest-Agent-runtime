@@ -22,6 +22,8 @@ from crowsnest_runtime.execution import (
     WorkspaceManager,
     build_run_args,
 )
+from crowsnest_runtime.execution.docker import DockerBackend
+from crowsnest_runtime.execution.spec import BackendError, DaemonIdentity
 from crowsnest_runtime.execution.workspace import WorkspaceError
 
 # --- hardening ---------------------------------------------------------------
@@ -383,3 +385,266 @@ def test_new_attempt_reaps_workers_left_by_a_crashed_attempt(env_parts):
     fresh.close()
     other.close()
     assert backend.live == set()
+
+
+# --- worker daemon: rootful or rootless (ADR-47) ------------------------------
+
+
+class _Daemon(FakeBackend):
+    """A backend whose daemon can be replaced or go away between workers."""
+
+    def __init__(self, rootless: bool, daemon_id: str = "ENGINE-A") -> None:
+        super().__init__()
+        self.rootless = rootless
+        self.daemon_id = daemon_id
+        self.available = True
+        self.asked = 0
+
+    def daemon_identity(self) -> DaemonIdentity:
+        self.asked += 1
+        if not self.available:
+            raise BackendError("cannot reach the worker Docker daemon: connection refused")
+        return DaemonIdentity(daemon_id=self.daemon_id, rootless=self.rootless)
+
+
+def _request():
+    from crowsnest_runtime.core.ports import EnvironmentRequest
+
+    return EnvironmentRequest(task_id="t-daemon", attempt_id="a" * 32)
+
+
+def test_rootless_workers_run_as_container_root_only_on_a_verified_rootless_daemon(tmp_path):
+    backend = _Daemon(rootless=True)
+    provider = ContainerEnvironmentProvider(
+        backend, WorkspaceManager(tmp_path / "ws"), image="w:t", daemon="rootless"
+    )
+    env = provider.provision(_request())
+    [spec] = backend.started
+    assert spec.user == "0:0" and spec.rootless
+    env.close()
+
+
+@pytest.mark.parametrize(
+    "declared, actual, match",
+    [
+        ("rootless", False, "refusing to run workers as root on the host"),
+        ("rootful", True, "set execution.daemon: rootless"),
+    ],
+)
+def test_a_daemon_that_is_not_as_declared_runs_nothing(tmp_path, declared, actual, match):
+    backend = _Daemon(rootless=actual)
+    provider = ContainerEnvironmentProvider(
+        backend,
+        WorkspaceManager(tmp_path / "ws"),
+        image="w:t",
+        daemon=declared,
+        user=None if declared == "rootless" else "1000:1000",
+    )
+    with pytest.raises(BackendError, match=match):
+        provider.provision(_request())
+    assert backend.started == []
+
+
+def test_rootless_needs_a_daemon_that_can_be_verified(tmp_path):
+    backend = FakeBackend()  # cannot say whether it is rootless
+    provider = ContainerEnvironmentProvider(
+        backend, WorkspaceManager(tmp_path / "ws"), image="w:t", daemon="rootless"
+    )
+    with pytest.raises(BackendError, match="cannot verify"):
+        provider.provision(_request())
+    assert backend.started == []
+
+
+@pytest.mark.parametrize(
+    "user, rootless",
+    [("0:0", False), ("0:1000", False), ("1000:0", False), ("1000:1000", True)],
+)
+def test_worker_spec_never_runs_as_host_root(user, rootless):
+    with pytest.raises(ValidationError):
+        WorkerSpec(name="w", image="w:t", user=user, rootless=rootless)
+
+
+def test_rootless_and_a_worker_user_are_exclusive(tmp_path):
+    with pytest.raises(ValueError, match="rootless"):
+        ContainerEnvironmentProvider(
+            FakeBackend(),
+            WorkspaceManager(tmp_path / "ws"),
+            image="w:t",
+            user="1000:1000",
+            daemon="rootless",
+        )
+
+
+def _info(daemon_id, options):
+    import json
+
+    return json.dumps({"id": daemon_id, "security_options": options}) + "\n"
+
+
+def test_docker_backend_detects_a_rootless_daemon_and_its_identity():
+    import subprocess
+
+    def runner(argv, **_):
+        assert argv[1:3] == ["info", "--format"]
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=_info("ENGINE-A", ["name=seccomp", "name=rootless"])
+        )
+
+    backend = DockerBackend(runner=runner)
+    assert backend.daemon_identity() == DaemonIdentity(daemon_id="ENGINE-A", rootless=True)
+    assert backend.is_rootless()
+
+
+@pytest.mark.parametrize(
+    "rc, stdout",
+    [
+        (0, '{"id":null,"security_options":null}\n'),  # what an unreachable daemon prints
+        (0, "null\n"),
+        (1, ""),
+        (0, "not json"),
+    ],
+)
+def test_an_unreachable_daemon_is_never_taken_for_a_rootful_one(rc, stdout):
+    import subprocess
+
+    def runner(argv, **_):
+        return subprocess.CompletedProcess(argv, rc, stdout=stdout, stderr="permission denied")
+
+    with pytest.raises(BackendError, match="cannot reach the worker Docker daemon"):
+        DockerBackend(runner=runner).is_rootless()
+
+
+@pytest.mark.parametrize("daemon_id", [None, "", "  "])
+def test_a_daemon_that_does_not_identify_itself_runs_nothing(daemon_id):
+    import subprocess
+
+    def runner(argv, **_):
+        return subprocess.CompletedProcess(argv, 0, stdout=_info(daemon_id, ["name=rootless"]))
+
+    with pytest.raises(BackendError, match="did not identify itself"):
+        DockerBackend(runner=runner).daemon_identity()
+
+
+def _rootless_provider(tmp_path, backend):
+    return ContainerEnvironmentProvider(
+        backend, WorkspaceManager(tmp_path / "ws"), image="w:t", daemon="rootless"
+    )
+
+
+def _task(n):
+    from crowsnest_runtime.core.ports import EnvironmentRequest
+
+    return EnvironmentRequest(task_id=f"t-{n}", attempt_id=f"{n}" * 32)
+
+
+def test_the_daemon_is_verified_immediately_before_every_worker(tmp_path):
+    backend = _Daemon(rootless=True)
+    provider = _rootless_provider(tmp_path, backend)
+    for n in range(3):
+        before = backend.asked
+        provider.provision(_task(n)).close()
+        assert backend.asked > before  # never a cached answer
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        # another rootless daemon now answers at the socket
+        ({"daemon_id": "ENGINE-B"}, "daemon changed since it was verified"),
+        # the socket now leads to the host's rootful daemon
+        ({"rootless": False, "daemon_id": "ENGINE-ROOT"}, "refusing to run workers as root"),
+        # the same engine, but no longer rootless
+        ({"rootless": False}, "refusing to run workers as root"),
+    ],
+)
+def test_a_replaced_daemon_runs_no_further_workers(tmp_path, change, match):
+    backend = _Daemon(rootless=True)
+    provider = _rootless_provider(tmp_path, backend)
+    provider.provision(_task(1)).close()
+    for key, value in change.items():
+        setattr(backend, key, value)
+    with pytest.raises(BackendError, match=match):
+        provider.provision(_task(2))
+    assert len(backend.started) == 1
+    # and it stays refused: restoring rootless mode alone does not rebind
+    backend.rootless = True
+    if "daemon_id" in change:
+        with pytest.raises(BackendError, match="daemon changed"):
+            provider.provision(_task(3))
+        assert len(backend.started) == 1
+
+
+def test_an_unavailable_daemon_runs_nothing_even_after_a_good_check(tmp_path):
+    backend = _Daemon(rootless=True)
+    provider = _rootless_provider(tmp_path, backend)
+    provider.provision(_task(1)).close()
+    backend.available = False
+    with pytest.raises(BackendError, match="cannot reach"):
+        provider.provision(_task(2))
+    assert len(backend.started) == 1
+    backend.available = True  # the same daemon back: work resumes
+    provider.provision(_task(3)).close()
+    assert len(backend.started) == 2
+
+
+def test_a_daemon_replaced_while_provisioning_starts_no_worker(tmp_path):
+    """The last check is right before the worker is created, after reaping and
+    input capture, not only when provisioning starts."""
+    backend = _Daemon(rootless=True)
+    provider = _rootless_provider(tmp_path, backend)
+    provider.provision(_task(1)).close()
+    reap = backend.reap
+
+    def swap_during_reap(task_id):
+        backend.daemon_id = "ENGINE-B"
+        return reap(task_id)
+
+    backend.reap = swap_during_reap
+    with pytest.raises(BackendError, match="daemon changed"):
+        provider.provision(_task(2))
+    assert len(backend.started) == 1
+    assert not any((tmp_path / "ws").glob("t-2*/**/out"))  # workspace released
+
+
+def test_check_workers_verify_the_daemon_too(tmp_path):
+    from crowsnest_runtime.core.ports import CheckRun, CheckUnavailable
+
+    backend = _Daemon(rootless=True)
+    provider = _rootless_provider(tmp_path, backend)
+    env = provider.provision(_task(1))
+    code = tmp_path / "check"
+    code.mkdir()
+    run = CheckRun(
+        check_id="c", version=1, code_dir=str(code), command=("true",), stdin="{}", cycle=1
+    )
+    backend.daemon_id = "ENGINE-B"
+    with pytest.raises(CheckUnavailable, match="daemon changed"):
+        env.run_check(run)
+    assert len(backend.started) == 1
+    env.close()
+
+
+def test_a_socket_redirected_to_another_daemon_is_detected_by_the_docker_backend(tmp_path):
+    """End to end through DockerBackend: the socket answers for a different daemon."""
+    import subprocess
+
+    answers = iter([("ENGINE-A", True), ("ENGINE-A", True), ("ENGINE-B", True)])
+    runs = []
+
+    def runner(argv, **_):
+        if argv[1] == "info":
+            daemon_id, rootless = next(answers)
+            opts = ["name=seccomp"] + (["name=rootless"] if rootless else [])
+            return subprocess.CompletedProcess(argv, 0, stdout=_info(daemon_id, opts))
+        if argv[1] == "ps":
+            return subprocess.CompletedProcess(argv, 0, stdout="")
+        if argv[1] == "run":
+            runs.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="cid\n")
+        return subprocess.CompletedProcess(argv, 0, stdout="")
+
+    provider = _rootless_provider(tmp_path, DockerBackend(runner=runner))
+    provider.provision(_task(1)).close()
+    with pytest.raises(BackendError, match="ENGINE-A -> ENGINE-B"):
+        provider.provision(_task(2))
+    assert len(runs) == 1

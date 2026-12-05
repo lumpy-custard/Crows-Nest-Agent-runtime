@@ -9,6 +9,7 @@ switched off by configuration; backends apply it unconditionally.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol, runtime_checkable
 
@@ -96,7 +97,10 @@ class WorkerSpec(_Spec):
     image: str
     mounts: tuple[Mount, ...] = ()
     workdir: str = "/workspace"
-    user: str = Field(default="65532:65532", pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")
+    user: str = Field(default="65532:65532", pattern=r"^[0-9]+:[0-9]+$")
+    # Set only after the daemon was verified rootless (ADR-47): container root is
+    # then the runtime's unprivileged host user. Otherwise root is never allowed.
+    rootless: bool = False
     network: Literal["none"] = "none"
     limits: ResourceLimits = ResourceLimits()
     labels: dict[str, str] = Field(default_factory=dict)
@@ -121,6 +125,16 @@ class WorkerSpec(_Spec):
         return v
 
     @model_validator(mode="after")
+    def _never_host_root(self) -> WorkerSpec:
+        uid, gid = (int(x) for x in self.user.split(":"))
+        if self.rootless:
+            if (uid, gid) != (0, 0):
+                raise ValueError("workers on a rootless daemon run as 0:0")
+        elif uid == 0 or gid == 0:
+            raise ValueError("workers never run as root on a rootful daemon")
+        return self
+
+    @model_validator(mode="after")
     def _distinct_targets(self) -> WorkerSpec:
         targets = [m.target for m in self.mounts]
         if len(targets) != len(set(targets)):
@@ -143,6 +157,16 @@ class WorkerHandle(_Spec):
 
 class BackendError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class DaemonIdentity:
+    """What the worker daemon says it is (ADR-47): its engine id and whether it
+    runs rootless. The id persists across daemon restarts, so a different id at
+    the same socket means a different daemon."""
+
+    daemon_id: str
+    rootless: bool
 
 
 @runtime_checkable

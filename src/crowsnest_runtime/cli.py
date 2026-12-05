@@ -117,7 +117,12 @@ def _integration_problems(cfg: Any) -> list[str]:
     integ = cfg.runtime.integration
     out: list[str] = []
     if integ.intake is not None:
-        if not integ.intake.directors:
+        if not integ.intake.accept_tasks:
+            _out(
+                "note: integration.intake.accept_tasks is off: installed, not activated; "
+                "every new task is refused (ADR-47)"
+            )
+        elif not integ.intake.directors:
             out.append("integration.intake has no directors: every request would be rejected")
         if integ.intake.accept_remote_approvals:
             _out(

@@ -66,6 +66,8 @@ crowsnest-runtime show <task-id> --events
 If a worker dies, its lease lapses and the next `work` resumes the task from its last checkpoint without repeating recorded actions.
 
 ### Operating it
+Production is installed by `ansible-infra-Crows-Nest` from a pinned release. The release supplies `deploy/compose.yaml`, the runtime container, and the Stage A configuration `deploy/production/runtime.yaml` (installed, not activated). Workers run on a dedicated rootless Docker daemon, which the runtime verifies before every worker and binds by its engine id (ADR-47; RUNBOOK section 0). Approved hardening exceptions are listed in [SECURITY-REGISTER.md](docs/SECURITY-REGISTER.md). No monitoring stack is installed. `/health`, `/ready` and `/metrics` (in the standard Prometheus text format) stay available for the future Crows Nest Monitoring Service.
+
 See [RUNBOOK.md](docs/RUNBOOK.md), [RELEASE.md](docs/RELEASE.md) and [SLO.md](docs/SLO.md) (ADR-42).
 ```bash
 crowsnest-runtime status [--json]       # queue, escalations, publish lag; exit 1 = needs a person
@@ -131,7 +133,7 @@ All configuration is YAML and validated strictly: an unknown or misspelt key is 
 - `credentials:` values may also be `{file: path}` for secrets rendered by Vault Agent.
 - `retention:` (optional) sets day windows: `checkpoints_days`, `events_days`, `tasks_days`, `inbox_days` and `outputs_days`, applied by `prune`.
 - `config/skills/<name>.yaml` holds one skill: versioned instructions an agent can load on demand. Skills never grant permissions.
-- `execution:` in `runtime.yaml` turns on Docker workers (`backend: docker`) and sets the image, workspace root and resource limits. Worker hardening cannot be configured off.
+- `execution:` in `runtime.yaml` turns on Docker workers (`backend: docker`) and sets the image, workspace root and resource limits. Worker hardening cannot be configured off. `daemon: rootless` declares a rootless worker daemon (ADR-47). The runtime verifies it before starting any worker. Workers then run as container root, which that daemon maps to the runtime's own unprivileged user.
 - `credentials:` in `runtime.yaml` maps a credential id to the *name* of an environment variable. Secret values never go in config files.
 - `service:` in `runtime.yaml` sets the task store (`store.backend`, `store.path`), `lease_seconds`, `max_attempts`, `max_concurrent` and `reserved_for_directors`.
 - `models:` in `runtime.yaml` lists approved OpenAI-compatible endpoints: `ref` (what agents pin), `base_url`, upstream `model`, `expected_upstream_model`, timeouts, `max_output_tokens`, sampling and `extra_body` provider parameters, an optional `api_key_credential` (a credential id, never a value), `on_missing_usage` and `max_format_retries`.
