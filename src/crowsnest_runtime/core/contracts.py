@@ -327,14 +327,27 @@ class ArtifactRecord(_Contract):
     media_type: str
 
 
+class CoveredDeliverable(_Contract):
+    """A deliverable a check says it examined, and the hash of the copy it read (ADR-45)."""
+
+    deliverable: str
+    sha256: str | None = None
+
+
 class CheckOutcome(_Contract):
-    """What one registered check concluded about one candidate (ADR-43)."""
+    """What one registered check concluded about one candidate (ADR-43).
+
+    ``params`` are the effective parameters it ran with, after the operator's
+    rules; ``covered`` what it confirmed it examined (ADR-45). Both are for audit.
+    """
 
     id: str
     version: int
     digest: str
     passed: bool
     findings: tuple[str, ...] = ()
+    params: dict[str, Any] = Field(default_factory=dict)
+    covered: tuple[CoveredDeliverable, ...] = ()
 
 
 class ValidationRecord(_Contract):

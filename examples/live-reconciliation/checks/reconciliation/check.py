@@ -26,16 +26,27 @@ is no tolerance, and no parameter can loosen a comparison (ADR-44).
 Reads the protocol input on stdin and prints one JSON verdict. Parameters:
 
     invoices / payments: "<shared workspace id>/<file>.csv"
-    summary: deliverable name of the summary (default reconciliation_summary)
-    report: deliverable name of the Markdown report (optional)
+    summary: deliverable name of the summary (required)
+    report: deliverable name of the Markdown report (required, unless scope is
+            summary_only)
+    scope: "full" (default) or "summary_only". Reduced coverage is never the
+           result of an omission: it must be asked for, and operators fix it
+           in a separately registered, separately authorised check (ADR-45).
 
-Any other parameter (for example a tolerance) means the check was configured
-for a different contract: it refuses to judge, so validation fails closed.
+Any other parameter (for example a tolerance), or a missing required one, means
+the check was configured for a different contract: it refuses to judge, so
+validation fails closed.
+
+Defence in depth (ADR-45): the check reads only the runtime's evidence copies,
+verifies each against the SHA-256 the runtime recorded, and confirms that a
+structured summary's value is that file's content. Its verdict lists what it
+examined ("checked"), so the runtime can confirm the coverage.
 """
 
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import sys
@@ -51,7 +62,24 @@ REPORT_WORDS = {
     "unknown_invoice": ("unknown", "no invoice", "orphan", "unmatched"),
 }
 CENT = Decimal("0.01")
-PARAMS = frozenset({"invoices", "payments", "summary", "report"})
+PARAMS = frozenset({"invoices", "payments", "summary", "report", "scope"})
+SCOPES = ("full", "summary_only")
+
+
+class CannotJudge(Exception):
+    """The input is not what this check is for: no verdict (exit 2, fail closed)."""
+
+
+def evidence_bytes(name: str, entry: dict) -> bytes:
+    """The runtime's evidence copy, verified against the hash the runtime recorded."""
+    path, want = entry.get("file"), entry.get("sha256")
+    if not isinstance(path, str) or not path.startswith("/") or not isinstance(want, str):
+        raise CannotJudge(f"deliverable {name!r} has no evidence file and hash")
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if hashlib.sha256(data).hexdigest() != want:
+        raise CannotJudge(f"deliverable {name!r} does not match its recorded hash")
+    return data
 
 
 def money(value: object) -> Decimal:
@@ -419,41 +447,71 @@ def check_report(text: str, totals, expected, known_ids, findings):
 
 
 def main() -> int:
-    request = json.load(sys.stdin)
+    try:
+        return judge(json.load(sys.stdin))
+    except CannotJudge as exc:
+        # A misconfigured check cannot judge: exit non-zero so the runtime fails closed.
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+def judge(request: dict) -> int:
     params = request.get("params", {})
     shared = request.get("shared", {})
     deliverables = request.get("deliverables", {})
     findings: list[str] = []
+    checked: list[dict] = []
     unknown = sorted(set(params) - PARAMS)
     if unknown:
         # Configured for a different contract (or an attempt to loosen it): no verdict.
-        print(
-            f"unknown parameter(s) {unknown}; amounts are compared in exact cents", file=sys.stderr
-        )
-        return 2
+        raise CannotJudge(f"unknown parameter(s) {unknown}; amounts are compared in exact cents")
+    scope = params.get("scope", "full")
+    if scope not in SCOPES:
+        raise CannotJudge(f"scope must be one of {SCOPES}")
+    summary_name, report_name = params.get("summary"), params.get("report")
+    if not isinstance(summary_name, str) or not summary_name:
+        raise CannotJudge("the summary parameter is required")
+    if scope == "full" and (not isinstance(report_name, str) or not report_name):
+        raise CannotJudge("the report parameter is required unless scope is summary_only")
+    if scope == "summary_only" and report_name is not None:
+        raise CannotJudge("a summary_only check takes no report parameter")
     try:
         totals, expected, known = expected_reconciliation(
             shared_file(shared, params.get("invoices", "")),
             shared_file(shared, params.get("payments", "")),
         )
     except (OSError, KeyError, ValueError) as exc:
-        # A misconfigured check cannot judge: exit non-zero so the runtime fails closed.
-        print(f"cannot load source data: {exc}", file=sys.stderr)
-        return 2
-    summary_entry = deliverables.get(params.get("summary", "reconciliation_summary"))
-    if summary_entry is None:
-        findings.append("the summary deliverable is missing")
+        raise CannotJudge(f"cannot load source data: {exc}") from None
+
+    entry = deliverables.get(summary_name)
+    if entry is None:
+        findings.append(f"the summary deliverable {summary_name!r} is missing")
+    elif entry.get("kind") != "structured":
+        # Never a pass; still recomputed, so the agent learns everything that is wrong.
+        findings.append(f"the summary {summary_name!r} is not a verified structured file")
+        check_summary(entry.get("value"), totals, expected, findings)
     else:
-        check_summary(summary_entry.get("value"), totals, expected, findings)
-    report_name = params.get("report")
-    if report_name:
+        try:
+            content = json.loads(evidence_bytes(summary_name, entry))
+        except ValueError:
+            raise CannotJudge(f"the summary {summary_name!r} evidence is not JSON") from None
+        if content != entry.get("value"):
+            raise CannotJudge(f"the summary {summary_name!r} value is not its file's content")
+        check_summary(content, totals, expected, findings)
+        checked.append({"deliverable": summary_name, "sha256": entry["sha256"]})
+
+    if scope == "full":
         entry = deliverables.get(report_name)
-        if not entry or "file" not in entry:
+        if not entry or entry.get("kind") != "artifact" or "file" not in entry:
             findings.append(f"the report deliverable {report_name!r} is not a file")
         else:
-            with open(entry["file"], encoding="utf-8") as fh:
-                check_report(fh.read(), totals, expected, known, findings)
-    print(json.dumps({"passed": not findings, "findings": findings}))
+            try:
+                text = evidence_bytes(report_name, entry).decode("utf-8")
+            except UnicodeDecodeError:
+                raise CannotJudge(f"the report {report_name!r} is not UTF-8") from None
+            check_report(text, totals, expected, known, findings)
+            checked.append({"deliverable": report_name, "sha256": entry["sha256"]})
+    print(json.dumps({"passed": not findings, "findings": findings, "checked": checked}))
     return 0
 
 

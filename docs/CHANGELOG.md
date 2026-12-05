@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2: validation integrity
+## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2–4.3: validation integrity
 ### Added
 - **File deliverables.** `kind: artifact` (with `media_type`) and `kind: structured`. The runtime reads the file itself, rejects links, paths outside `/out`, non-regular, empty, oversized, non-UTF-8 and invalid JSON/CSV files, applies the schema to the content, and keeps an integrity-hashed copy. `Result.artifacts` is the manifest.
 - **Canonical structured results.** A structured deliverable is the content of the JSON file the agent's code wrote.
@@ -23,6 +23,14 @@
 - **Reference check: report figures are bound and signed (P4.1-01).** Each total is checked wherever it is stated with its label. Table amounts are read by column header for their own invoice. Signs, accounting negatives and shortfall/surplus words are enforced.
 - **Reference check: exact cents, no tolerance (P4.1-02).** It no longer accepts a `tolerance` parameter, and it refuses any parameter it does not know, failing closed. Re-pinned.
 - A policy-required check whose required parameters are missing is refused at admission (`invalid_check_params`) instead of failing validation afterwards.
+### Added (Phase 4.3, ADR-45: mandatory validation coverage)
+- **Deliverable-bound check parameters.** A parameter rule can declare `deliverable: {kinds, media_types}`. At admission, the deliverable it names must be declared, required and of an accepted kind. Otherwise the task is rejected with `insufficient_validation_coverage`, so mandatory deliverables cannot be removed, made optional or downgraded to unverified values.
+- **Coverage in check verdicts.** The protocol v1 verdict gains an optional `checked` list (`deliverable`, `sha256`). A pass from a check with deliverable-bound parameters counts only if it confirms every such deliverable, with the hash of the runtime's evidence copy. Otherwise validation fails closed.
+- **Audit evidence.** Each check outcome records its effective `params` and its `covered` deliverables with hashes, in results, checkpoints and validation events.
+- **Regression tests.** `tests/test_validation_coverage.py` covers the 22-row VAL-18 checklist. A real-worker test in `tests/test_docker_integration.py` checks coverage with the report parameter omitted.
+### Fixed (Phase 4.3)
+- **Report validation could be dropped (P4.2-01).** The reference check's `summary` and `report` parameters are fixed by the operator and bound to a structured and a Markdown artifact deliverable. A task chooses only its source data.
+- **Reference check hardening.** It requires `report` unless `scope: summary_only` is fixed in a separately registered profile. It reads only hashed evidence copies, verifying each hash and that the summary value is its file's content, and reports what it examined. Re-pinned.
 ### Fixed
 - **`status --json` exit code (P6-01).** It exited 0 when attention was needed (expired leases, uncertain actions or publish failures). Both output formats now return the same exit code: 1 when attention is needed.
 ### Schema

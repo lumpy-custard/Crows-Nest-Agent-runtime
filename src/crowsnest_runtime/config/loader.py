@@ -214,6 +214,17 @@ class ValidationConfig(_Strict):
     agents: dict[str, AgentValidationConfig] = Field(default_factory=dict)
 
 
+class CheckDeliverableConfig(_Strict):
+    """The parameter names a deliverable the check must examine (ADR-45)."""
+
+    kinds: list[Literal["value", "artifact", "structured"]] = Field(
+        default_factory=lambda: ["artifact", "structured"], min_length=1
+    )
+    media_types: (
+        list[Literal["application/json", "text/csv", "text/markdown", "text/plain"]] | None
+    ) = None
+
+
 class CheckParamConfig(_Strict):
     """The operator's rule for one check parameter (ADR-44). A task may choose a
     value only within it; ``fixed`` values cannot be changed at all.
@@ -229,11 +240,13 @@ class CheckParamConfig(_Strict):
     minimum: str | int | None = None
     maximum: str | int | None = None
     max_length: int = Field(default=1_000, ge=1, le=100_000)
+    # The value names a deliverable the check must examine, of these kinds (ADR-45).
+    deliverable: CheckDeliverableConfig | None = None
 
     def rule(self):
         from decimal import Decimal, InvalidOperation
 
-        from ..validation.checks import ParamRule
+        from ..validation.checks import DeliverableRule, ParamRule
 
         def bound(v: str | int | None) -> Decimal | None:
             if v is None:
@@ -256,6 +269,14 @@ class CheckParamConfig(_Strict):
             minimum=bound(self.minimum),
             maximum=bound(self.maximum),
             max_length=self.max_length,
+            deliverable=None
+            if self.deliverable is None
+            else DeliverableRule(
+                kinds=tuple(self.deliverable.kinds),
+                media_types=None
+                if self.deliverable.media_types is None
+                else tuple(self.deliverable.media_types),
+            ),
         )
 
 

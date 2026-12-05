@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-04
 
-**Status:** Proposed; Phase 4.2. Remediates the Phase 4.1 acceptance findings P4.1-01 and P4.1-02 (work packages VAL-11 to VAL-14). Amends ADR-43; does not reopen it.
+**Status:** Proposed; Phase 4.2. Remediates the Phase 4.1 acceptance findings P4.1-01 and P4.1-02 (work packages VAL-11 to VAL-14). Amends ADR-43; does not reopen it. Extended by ADR-45 (mandatory validation coverage).
 
 ## Context
 The Phase 4.1 acceptance run found two financial integrity defects:

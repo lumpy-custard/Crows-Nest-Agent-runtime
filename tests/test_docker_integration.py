@@ -265,16 +265,87 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
                 for i in range(1, 7)
             ],
         }
-        passed, findings = run_check(
+        verdict = run_check(
             e,
             spec,
             task_id="t",
-            params={"invoices": "recon/invoices.csv", "payments": "recon/payments.csv"},
-            deliverables={"reconciliation_summary": {"kind": "structured", "value": invented}},
+            params={
+                "invoices": "recon/invoices.csv",
+                "payments": "recon/payments.csv",
+                "summary": "reconciliation_summary",
+                "scope": "summary_only",
+            },
+            deliverables={"reconciliation_summary": {"kind": "value", "value": invented}},
             shared=["recon"],
             cycle=0,
         )
-        assert not passed
-        assert any("sum to 300" in f for f in findings)
+        assert not verdict.passed
+        assert any("sum to 300" in f for f in verdict.findings)
+        assert any("not a verified structured file" in f for f in verdict.findings)
     finally:
         e.close()
+
+
+@pytest.mark.parametrize("report_ok", [True, False])
+def test_mandatory_report_coverage_end_to_end_in_real_workers(tmp_path, report_ok):
+    # ADR-45: with the report parameter omitted, the shipped check still examines the
+    # report's evidence copy inside a real worker, verifies its hash and says so.
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from conftest import MODEL, FixedClock, activate, make_definition
+    from test_result_integrity import (
+        AGENT,
+        EXAMPLE,
+        PARAMS,
+        REPORT,
+        _contract,
+        _final,
+        _policy,
+        _registry_with,
+        _writes,
+    )
+
+    from crowsnest_runtime import AgentRuntime, InMemoryRegistry, TaskStatus
+    from crowsnest_runtime.adapters.models import FixedModelRouter, ScriptedModel
+    from crowsnest_runtime.adapters.sinks import InMemoryEventSink
+
+    wm = WorkspaceManager(tmp_path / "ws")
+    shared = wm.root / "shared" / "recon"
+    shared.mkdir()
+    for name in ("invoices.csv", "payments.csv"):
+        shutil.copy(EXAMPLE / "data" / name, shared / name)
+    report = REPORT if report_ok else REPORT.replace("-2,074.74", "2,074.74")
+    reg = InMemoryRegistry()
+    activate(reg, make_definition(name=AGENT))
+    contract = _contract(
+        validation_policy={
+            "max_correction_cycles": 0,
+            "checks": [
+                {
+                    "id": "reconciliation.reference",
+                    "params": {k: PARAMS[k] for k in ("invoices", "payments")},
+                }
+            ],
+        }
+    )
+    rt = AgentRuntime(
+        registry=reg,
+        models=FixedModelRouter({MODEL: ScriptedModel([*_writes(report=report), _final()])}),
+        environment=ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE),
+        events=InMemoryEventSink(),
+        clock=FixedClock(),
+        global_policy=_policy(),
+        checks=_registry_with(),
+    )
+    result = rt.run(contract)
+    [record] = result.validation_evidence
+    [outcome] = record.checks
+    covered = {c.deliverable: c.sha256 for c in outcome.covered}
+    assert covered == {a.name: a.sha256 for a in record.artifacts}
+    if report_ok:
+        assert result.status is TaskStatus.COMPLETED, result.outstanding_issues
+    else:
+        assert result.status is TaskStatus.FAILED
+        assert any("net_difference as 2,074.74" in i for i in result.outstanding_issues)

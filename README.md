@@ -95,7 +95,7 @@ deliverables:
 validation_policy:
   checks: [{id: reconciliation.reference, params: {...}}]          # operator-registered check
 ```
-A task can pass a check only the parameters the operator declared for it, within the operator's bounds (ADR-44).
+A task can pass a check only the parameters the operator declared for it, within the operator's bounds (ADR-44). What a check examines is fixed by the operator, and a pass must confirm it examined each mandatory deliverable (ADR-45).
 The result lists each file in `artifacts` (path, SHA-256, size), and records every validation pass in `validation_evidence`. See `examples/live-reconciliation/`.
 
 ### Approvals and agent definitions
@@ -126,7 +126,7 @@ All configuration is YAML and validated strictly: an unknown or misspelt key is 
 - `policy:` in `runtime.yaml` also sets `approval_at` (default `execute`; `none` disables it) and `risk_classes` (`approval_at`, `independent_review`).
 - `registry:` chooses where active definitions come from: `files` (default) or `store` (the durable registry).
 - `validation.validator` names the validator-role definition used for independent review. `validation.agents.<agent>` can require `checks` and `independent_review` for every task an agent runs.
-- `checks:` registers deterministic validators (ADR-43): `id`, `version`, `path` (code directory), `command` and `sha256` (from `crowsnest-runtime checks digest <path>`). Risk classes can require them with `checks: [...]`. `params:` declares the parameters a task may pass, with their bounds (ADR-44): `type`, `required`, `default`, `fixed`, `enum`, `pattern`, `minimum`, `maximum`. Undeclared parameters are refused, so a task can tighten a check but never loosen it.
+- `checks:` registers deterministic validators (ADR-43): `id`, `version`, `path` (code directory), `command` and `sha256` (from `crowsnest-runtime checks digest <path>`). Risk classes can require them with `checks: [...]`. `params:` declares the parameters a task may pass, with their bounds (ADR-44): `type`, `required`, `default`, `fixed`, `enum`, `pattern`, `minimum`, `maximum`. Undeclared parameters are refused, so a task can tighten a check but never loosen it. A parameter that selects what the check examines should be `fixed` with a `deliverable: {kinds, media_types}` rule (ADR-45). The task must then declare that deliverable as required and of that kind, and the check's verdict must confirm it examined the evidence copy (`checked`). Reduced coverage, such as summary-only, needs its own registered check, required by policy.
 - `integration:` (optional) sets `backbone` (publishing endpoint, TLS/mTLS files, security labels), `intake` (listen address, `directors` mapping source services to directors, remote answers/approvals), `capabilities` (Broker, services and the tools offered to agents) and `human_requests`.
 - `credentials:` values may also be `{file: path}` for secrets rendered by Vault Agent.
 - `retention:` (optional) sets day windows: `checkpoints_days`, `events_days`, `tasks_days`, `inbox_days` and `outputs_days`, applied by `prune`.

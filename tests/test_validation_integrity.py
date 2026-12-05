@@ -14,6 +14,7 @@ Regression tests for the Phase 4.1 acceptance defects (VAL-14):
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shutil
 import subprocess
@@ -47,6 +48,7 @@ from crowsnest_runtime.validation.checks import (
     CheckParamsError,
     CheckRegistryError,
     ParamRule,
+    directory_digest,
     resolve_params,
 )
 
@@ -105,6 +107,30 @@ def workspaces(tmp_path):
     return wm
 
 
+def evidence(tmp: Path, summary: Any, report: str | None) -> dict[str, Any]:
+    """Deliverable entries as the runtime builds them: evidence copies with hashes."""
+    raw = json.dumps(summary).encode()
+    (tmp / "summary.json").write_bytes(raw)
+    out: dict[str, Any] = {
+        "reconciliation_summary": {
+            "kind": "structured",
+            "value": json.loads(raw),
+            "file": str(tmp / "summary.json"),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    }
+    if report is not None:
+        data = report.encode("utf-8")
+        (tmp / "report.md").write_bytes(data)
+        out["report_path"] = {
+            "kind": "artifact",
+            "media_type": "text/markdown",
+            "file": str(tmp / "report.md"),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+    return out
+
+
 def judge(
     report: str | None,
     summary: Any = SUMMARY,
@@ -119,16 +145,7 @@ def judge(
     shared.mkdir(exist_ok=True)
     (shared / "invoices.csv").write_text(invoices)
     (shared / "payments.csv").write_text(payments)
-    deliverables: dict[str, Any] = {
-        "reconciliation_summary": {"kind": "structured", "value": summary},
-    }
-    if report is not None:
-        (tmp / "report.md").write_text(report, encoding="utf-8")
-        deliverables["report_path"] = {
-            "kind": "artifact",
-            "media_type": "text/markdown",
-            "file": str(tmp / "report.md"),
-        }
+    deliverables = evidence(tmp, summary, report)
     payload = {
         "protocol": 1,
         "check": {"id": CHECK, "version": 1},
@@ -425,7 +442,12 @@ def test_amounts_are_compared_in_exact_cents(tmp_path, value, passes):
         None,
         summary,
         tmp=tmp_path,
-        params={"invoices": "r/invoices.csv", "payments": "r/payments.csv"},
+        params={
+            "invoices": "r/invoices.csv",
+            "payments": "r/payments.csv",
+            "summary": "reconciliation_summary",
+            "scope": "summary_only",
+        },
     )
     assert passed is passes, findings
 
@@ -503,7 +525,6 @@ def test_param_rules_in_runtime_config(tmp_path):
     code = tmp_path / "check"
     code.mkdir()
     (code / "check.py").write_text("print(1)\n")
-    from crowsnest_runtime.validation.checks import directory_digest
 
     def config(params: str) -> Path:
         (tmp_path / "runtime.yaml").write_text(
@@ -564,8 +585,8 @@ def test_shipped_example_accepts_its_task_and_refuses_a_tolerance():
 
 def test_admission_with_no_work_done_for_bad_params(workspaces):
     contract = _contract(
-        validation_policy={"checks": [{"id": CHECK, "params": {**PARAMS, "summary": 5}}]}
+        validation_policy={"checks": [{"id": CHECK, "params": {**PARAMS, "invoices": 5}}]}
     )
     result, sink, _ = _run(workspaces, [plan()], contract=contract)
     assert result.failure_report.reason == "invalid_check_params"
-    assert "'summary' must be a string" in result.failure_report.detail
+    assert "'invoices' must be a string" in result.failure_report.detail
