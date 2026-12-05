@@ -28,16 +28,31 @@ Protocol (version 1). Input on stdin::
 
 Output on stdout, exit code 0::
 
-    {"passed": true|false, "findings": ["...", ...]}
+    {"passed": true|false, "findings": ["...", ...],
+     "checked": [{"deliverable": "<name>", "sha256": "..."}, ...]}
 
-Anything else (non-zero exit, timeout, invalid output) means the check could not
-give a verdict, and validation fails closed.
+``checked`` names the deliverables the check actually examined, with the hash of
+the evidence copy it read (``sha256`` is omitted for value deliverables). It is
+optional, except that a check with deliverable-bound parameters (ADR-45) must
+confirm every deliverable those parameters name, with the right hash, before a
+``passed: true`` counts.
+
+Anything else (non-zero exit, timeout, invalid output, a pass without the
+required coverage) means the check could not give a verdict, and validation
+fails closed.
 
 Parameters (ADR-44). The operator declares the parameters each check accepts and
 the bounds on them. A task may only choose values within those bounds: it can
 select inputs and tighten a bound, never loosen what the operator set. A check
 that declares no parameters accepts none. ``resolve_params`` applies the rules
 when the task is admitted.
+
+Coverage (ADR-45). A parameter rule can say its value names a deliverable
+(``deliverable``), and which kinds and media types are acceptable. At admission
+that deliverable must exist in the contract, be required and be of an accepted
+kind (``coverage_problems``), so a task cannot drop, weaken or downgrade what
+the operator's check must examine. After the run, the check's verdict must
+confirm it examined those deliverables (``verify_coverage``).
 """
 
 from __future__ import annotations
@@ -68,6 +83,21 @@ class CheckParamsError(ValueError):
     """Task parameters for a check break the operator's rules (ADR-44)."""
 
 
+DELIVERABLE_KINDS = ("value", "artifact", "structured")
+
+
+@dataclass(frozen=True)
+class DeliverableRule:
+    """The parameter's value names a deliverable the check must examine (ADR-45)."""
+
+    kinds: tuple[str, ...] = ("artifact", "structured")
+    media_types: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.kinds or set(self.kinds) - set(DELIVERABLE_KINDS):
+            raise CheckRegistryError(f"deliverable kinds must be among {DELIVERABLE_KINDS}")
+
+
 ParamType = Literal["string", "decimal", "integer", "boolean"]
 MAX_PARAM_STRING = 1_000
 
@@ -92,8 +122,11 @@ class ParamRule:
     minimum: Decimal | None = None
     maximum: Decimal | None = None
     max_length: int = MAX_PARAM_STRING
+    deliverable: DeliverableRule | None = None
 
     def __post_init__(self) -> None:
+        if self.deliverable is not None and self.type != "string":
+            raise CheckRegistryError("only a string parameter can name a deliverable")
         if self.fixed is not None and self.default is not None:
             raise CheckRegistryError("a parameter cannot have both fixed and default")
         if self.type not in ("decimal", "integer") and (
@@ -255,6 +288,38 @@ class CheckSpec:
     def resolve_params(self, supplied: Mapping[str, Any]) -> dict[str, Any]:
         return resolve_params(self.id, self.params, supplied)
 
+    def covered_deliverables(self, params: Mapping[str, Any]) -> dict[str, DeliverableRule]:
+        """Deliverable name -> rule, for every deliverable-bound parameter in use."""
+        return {
+            params[n]: r.deliverable
+            for n, r in sorted(self.params.items())
+            if r.deliverable is not None and isinstance(params.get(n), str)
+        }
+
+    def coverage_problems(self, params: Mapping[str, Any], deliverables: Any) -> list[str]:
+        """Why the contract's deliverables cannot give this check its coverage (ADR-45).
+
+        ``deliverables`` are the contract's ``Deliverable`` entries.
+        """
+        declared = {d.name: d for d in deliverables}
+        problems = []
+        for name, rule in self.covered_deliverables(params).items():
+            d = declared.get(name)
+            if d is None:
+                problems.append(f"the task does not declare the deliverable {name!r}")
+            elif not d.required:
+                problems.append(f"the deliverable {name!r} must be required")
+            elif d.kind not in rule.kinds:
+                problems.append(
+                    f"the deliverable {name!r} must be of kind {' or '.join(rule.kinds)}, "
+                    f"not {d.kind}"
+                )
+            elif rule.media_types is not None and d.media_type not in rule.media_types:
+                problems.append(
+                    f"the deliverable {name!r} must have media type {' or '.join(rule.media_types)}"
+                )
+        return [f"check {self.id}: {p}" for p in problems]
+
     def verify(self) -> None:
         actual = directory_digest(self.code_dir)
         if actual != self.digest:
@@ -291,7 +356,58 @@ def _finding(item: Any) -> str:
     return " ".join(text.split())[:MAX_FINDING_CHARS]
 
 
+@dataclass(frozen=True)
+class Verdict:
+    passed: bool
+    findings: tuple[str, ...]
+    # Deliverable name -> hash of the evidence copy the check says it examined.
+    checked: Mapping[str, str | None] = field(default_factory=dict, hash=False)
+
+
+def _parse_checked(check: CheckSpec, raw: Any) -> dict[str, str | None]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, list):
+        raise CheckUnavailable(f"check {check.id} verdict 'checked' is not a list")
+    out: dict[str, str | None] = {}
+    for item in raw[:200]:
+        if not isinstance(item, dict) or not isinstance(item.get("deliverable"), str):
+            raise CheckUnavailable(f"check {check.id} verdict 'checked' entry has no deliverable")
+        sha = item.get("sha256")
+        if sha is not None and not isinstance(sha, str):
+            raise CheckUnavailable(f"check {check.id} verdict 'checked' sha256 is not a string")
+        out[item["deliverable"]] = sha
+    return out
+
+
+def verify_coverage(
+    check: CheckSpec,
+    params: Mapping[str, Any],
+    deliverables: Mapping[str, Any],
+    verdict: Verdict,
+) -> None:
+    """A pass counts only if the check examined every deliverable it must (ADR-45):
+    by name, and for files the very evidence copy the runtime hashed."""
+    if not verdict.passed:
+        return
+    for name in check.covered_deliverables(params):
+        if name not in verdict.checked:
+            raise CheckUnavailable(
+                f"check {check.id} passed without confirming it examined {name!r}"
+            )
+        want = (deliverables.get(name) or {}).get("sha256")
+        if want is not None and verdict.checked[name] != want:
+            raise CheckUnavailable(
+                f"check {check.id} examined a different {name!r} than the evidence copy"
+            )
+
+
 def parse_verdict(check: CheckSpec, stdout: str) -> tuple[bool, tuple[str, ...]]:
+    verdict = parse_full_verdict(check, stdout)
+    return verdict.passed, verdict.findings
+
+
+def parse_full_verdict(check: CheckSpec, stdout: str) -> Verdict:
     try:
         data = json.loads(stdout.strip().splitlines()[-1] if stdout.strip() else "")
     except (ValueError, IndexError):
@@ -306,7 +422,7 @@ def parse_verdict(check: CheckSpec, stdout: str) -> tuple[bool, tuple[str, ...]]
         findings += (f"... and {len(raw) - MAX_FINDINGS} more",)
     if not data["passed"] and not findings:
         findings = ("failed without stating a finding",)
-    return data["passed"], findings
+    return Verdict(data["passed"], findings, _parse_checked(check, data.get("checked")))
 
 
 def run_check(
@@ -318,7 +434,7 @@ def run_check(
     deliverables: dict[str, Any],
     shared: list[str],
     cycle: int,
-) -> tuple[bool, tuple[str, ...]]:
+) -> Verdict:
     check.verify()  # tampering after registration stops the run
     payload = {
         "protocol": PROTOCOL,
@@ -345,4 +461,6 @@ def run_check(
     if res.exit_code != 0:
         tail = " ".join(res.stderr.split())[-300:]
         raise CheckUnavailable(f"check {check.id} exited with {res.exit_code}: {tail}")
-    return parse_verdict(check, res.stdout)
+    verdict = parse_full_verdict(check, res.stdout)
+    verify_coverage(check, params, deliverables, verdict)
+    return verdict

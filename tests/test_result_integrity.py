@@ -582,7 +582,7 @@ def test_check_without_its_data_fails_closed(workspaces):
         workspaces, [*_writes(), _final()], contract=contract, checks=_registry_with(params={})
     )
     assert result.failure_report.reason == "validation_unavailable"
-    assert "cannot load source data" in result.failure_report.detail
+    assert "the summary parameter is required" in result.failure_report.detail
 
 
 def test_unknown_check_rejects_the_task(workspaces):

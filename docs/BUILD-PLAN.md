@@ -13,12 +13,18 @@ Status: Proposed sequencing; no implementation or repository changes authorised 
 | 6 — Pilot hardening | Observability, retention/redaction, load profiling, operational runbooks, deployment packaging, regression and adversarial tests. | Human-reviewed pilot readiness; approved release and rollback procedure; target SLOs established. |
 
 
+### Phase 4.3 status (mandatory validation coverage)
+Implemented (ADR-45) after the Phase 4.2 acceptance run found that a required check could pass without examining the report (P4.2-01; work packages VAL-15 to VAL-19).
+- **Operator-fixed coverage:** parameters that select what a check examines are fixed and bound to deliverables, which must be declared, required and verified files at admission.
+- **Confirmed coverage:** a pass must name every such deliverable with its evidence hash, or validation fails closed. Effective parameters and coverage are kept as evidence.
+- **Authorised profiles:** reduced coverage, such as summary-only, needs its own registered check under its own policy.
+- **Regression tests:** `tests/test_validation_coverage.py` covers the VAL-18 checklist.
+
 ### Phase 4.2 status (validation integrity)
 Implemented (ADR-44) after the Phase 4.1 acceptance run found two financial integrity defects (P4.1-01, P4.1-02; work packages VAL-11 to VAL-14).
 - **Report figures** are bound to their fields and checked with their sign.
 - **Check parameters** are declared and bounded by the operator, and enforced at admission. The reference check compares exact cents and has no tolerance.
 - **Regression tests:** `tests/test_validation_integrity.py`.
-- **Phase 4.3 (P4.2-01, VAL-15/16):** parameters that select what a check covers are fixed by the operator. The reference check always reads both the summary and the report; a summary-only workflow needs its own authorised check.
 - **Separate work:** reviewer protocol and competency (REV-01 to REV-03) is assessed on its own. Deterministic report rendering from canonical results (ART-01) is a future enhancement.
 
 ### Phase 4.1 status (result integrity)

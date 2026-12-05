@@ -283,9 +283,14 @@ class AgentRuntime:
         for check_id, supplied in wanted.items():
             spec = self._checks.get(check_id)  # type: ignore[union-attr]
             try:
-                checks.append((spec, spec.resolve_params(supplied)))
+                params = spec.resolve_params(supplied)
             except ValueError as exc:
                 raise reject("invalid_check_params", str(exc)) from None
+            # What the check must examine has to be there, required and verifiable (ADR-45).
+            problems = spec.coverage_problems(params, contract.deliverables)
+            if problems:
+                raise reject("insufficient_validation_coverage", "; ".join(problems))
+            checks.append((spec, params))
         if (checks or any(d.is_file for d in contract.deliverables)) and self._environment is None:
             raise reject(
                 "environment_unavailable",

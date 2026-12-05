@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-04
 
-**Status:** Proposed; Phase 4.2, amended in Phase 4.3. Remediates the Phase 4.1 acceptance findings P4.1-01 and P4.1-02 (work packages VAL-11 to VAL-14) and the Phase 4.2 finding P4.2-01 (VAL-15, VAL-16). Amends ADR-43; does not reopen it.
+**Status:** Proposed; Phase 4.2. Remediates the Phase 4.1 acceptance findings P4.1-01 and P4.1-02 (work packages VAL-11 to VAL-14). Amends ADR-43; does not reopen it. Extended by ADR-45 (mandatory validation coverage).
 
 ## Context
 The Phase 4.1 acceptance run found two financial integrity defects:
@@ -53,19 +53,3 @@ Domain rules must stay out of the core (ADR-19, ADR-43).
 - **Reports are held to the data.** A report that states a total without its label, or with an unsigned amount for a negative figure, now fails validation and gets a correction cycle. Task instructions should ask for signed amounts.
 - **Remaining risk.** Free-form prose can still state a figure the check cannot bind to a field. The lasting fix is not to have a model transcribe verified figures at all: render amounts, tables and classifications deterministically from the canonical result, and let the agent write only commentary (ART-01, future; aligned with the Crows Nest Artifact Engine).
 - **Out of scope.** The reviewer protocol and competency work (REV-01 to REV-03) is assessed separately unless it turns up a runtime defect.
-
-## Amendment (Phase 4.3): mandatory coverage, not just mandatory execution
-**Finding P4.2-01 (High).** A required check can run and pass while part of what it should check is skipped. The shipped reference check let a task choose its `report` parameter, which was optional, so a task that omitted it got only the summary checked. A correct summary with a wrong-sign report then completed with `validation.passed`. The generic parameter mechanism worked as configured; the configuration allowed an omission that weakened the operator's financial policy.
-
-**Decision.**
-- A parameter that decides *what a check covers* (which deliverables it reads) is part of the operator's validation standard, not a task input. Operators fix it (`fixed`). A task may omit it or repeat it, never redirect or drop it.
-- The shipped reference check fixes `summary: reconciliation_summary` and `report: report_path`. A task may choose only its source data (`invoices`, `payments`). If the task does not deliver `report_path` as a file, validation fails.
-- A workflow that legitimately checks less, such as a summary-only reconciliation, is an explicitly authorised validation profile: a separately registered check with its own rules, required by the operator's policy for that workflow. Naming such a check never displaces a check that policy requires.
-
-**Regression tests (VAL-16).** `tests/test_validation_integrity.py` covers:
-- the report parameter omitted, with a wrong report (rejected) and a correct one (accepted only after the report was checked);
-- the report and summary parameters redirected or blanked (refused at admission);
-- a task without the report deliverable (validation fails);
-- a summary-only profile under its own policy (allowed), which still cannot displace the full check under the financial class.
-
-**Guidance for operators.** When registering a check, fix every parameter that selects what it covers. Leave open only parameters that select inputs within a granted scope.

@@ -14,6 +14,7 @@ Regression tests for the Phase 4.1 acceptance defects (VAL-14):
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import final, plan
+from conftest import plan
 from test_result_integrity import (
     CHECK,
     CHECK_DIR,
@@ -35,7 +36,6 @@ from test_result_integrity import (
     _contract,
     _deficiencies,
     _final,
-    _policy,
     _registry_with,
     _run,
     _writes,
@@ -44,11 +44,9 @@ from test_result_integrity import (
 from crowsnest_runtime import TaskStatus
 from crowsnest_runtime.config import ConfigError, load_config, load_task
 from crowsnest_runtime.execution.workspace import WorkspaceManager
-from crowsnest_runtime.policy.gate import DEFAULT_RISK_CLASSES, GlobalPolicy, RiskClass
 from crowsnest_runtime.validation.checks import (
     CheckParamsError,
     CheckRegistryError,
-    CheckSpec,
     ParamRule,
     directory_digest,
     resolve_params,
@@ -109,6 +107,30 @@ def workspaces(tmp_path):
     return wm
 
 
+def evidence(tmp: Path, summary: Any, report: str | None) -> dict[str, Any]:
+    """Deliverable entries as the runtime builds them: evidence copies with hashes."""
+    raw = json.dumps(summary).encode()
+    (tmp / "summary.json").write_bytes(raw)
+    out: dict[str, Any] = {
+        "reconciliation_summary": {
+            "kind": "structured",
+            "value": json.loads(raw),
+            "file": str(tmp / "summary.json"),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    }
+    if report is not None:
+        data = report.encode("utf-8")
+        (tmp / "report.md").write_bytes(data)
+        out["report_path"] = {
+            "kind": "artifact",
+            "media_type": "text/markdown",
+            "file": str(tmp / "report.md"),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+    return out
+
+
 def judge(
     report: str | None,
     summary: Any = SUMMARY,
@@ -123,16 +145,7 @@ def judge(
     shared.mkdir(exist_ok=True)
     (shared / "invoices.csv").write_text(invoices)
     (shared / "payments.csv").write_text(payments)
-    deliverables: dict[str, Any] = {
-        "reconciliation_summary": {"kind": "structured", "value": summary},
-    }
-    if report is not None:
-        (tmp / "report.md").write_text(report, encoding="utf-8")
-        deliverables["report_path"] = {
-            "kind": "artifact",
-            "media_type": "text/markdown",
-            "file": str(tmp / "report.md"),
-        }
+    deliverables = evidence(tmp, summary, report)
     payload = {
         "protocol": 1,
         "check": {"id": CHECK, "version": 1},
@@ -429,7 +442,12 @@ def test_amounts_are_compared_in_exact_cents(tmp_path, value, passes):
         None,
         summary,
         tmp=tmp_path,
-        params={"invoices": "r/invoices.csv", "payments": "r/payments.csv"},
+        params={
+            "invoices": "r/invoices.csv",
+            "payments": "r/payments.csv",
+            "summary": "reconciliation_summary",
+            "scope": "summary_only",
+        },
     )
     assert passed is passes, findings
 
@@ -507,7 +525,6 @@ def test_param_rules_in_runtime_config(tmp_path):
     code = tmp_path / "check"
     code.mkdir()
     (code / "check.py").write_text("print(1)\n")
-    from crowsnest_runtime.validation.checks import directory_digest
 
     def config(params: str) -> Path:
         (tmp_path / "runtime.yaml").write_text(
@@ -573,166 +590,3 @@ def test_admission_with_no_work_done_for_bad_params(workspaces):
     result, sink, _ = _run(workspaces, [plan()], contract=contract)
     assert result.failure_report.reason == "invalid_check_params"
     assert "'invoices' must be a string" in result.failure_report.detail
-
-
-# --- P4.2-01: report validation cannot be dropped or redirected (VAL-15, VAL-16) ------
-
-DATA_ONLY = {"invoices": PARAMS["invoices"], "payments": PARAMS["payments"]}
-WRONG_SIGN = REPORT.replace("Net difference: -2,074.74", "Net difference: 2,074.74")
-
-
-def _checked(params: dict[str, Any]):
-    return _contract(
-        validation_policy={"max_correction_cycles": 0, "checks": [{"id": CHECK, "params": params}]}
-    )
-
-
-def _check_params(backend) -> dict[str, Any]:
-    [run] = backend.check_runs
-    return json.loads(run["stdin"])["params"]
-
-
-def test_omitted_report_parameter_still_checks_the_report(workspaces):
-    # The acceptance probe: right summary, wrong-sign report, no "report" parameter.
-    result, _, backend = _run(
-        workspaces, [*_writes(report=WRONG_SIGN), _final()], contract=_checked(DATA_ONLY)
-    )
-    assert result.status is TaskStatus.FAILED, "the report must be checked"
-    assert result.failure_report.reason == "validation_failed"
-    assert "net_difference as 2,074.74" in _deficiencies(result)
-    assert _check_params(backend)["report"] == "report_path"
-
-
-def test_correct_report_with_omitted_parameter_passes_only_after_report_validation(workspaces):
-    result, _, backend = _run(workspaces, [*_writes(), _final()], contract=_checked(DATA_ONLY))
-    assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
-    assert _check_params(backend) == {
-        **DATA_ONLY,
-        "summary": "reconciliation_summary",
-        "report": "report_path",
-    }
-    [record] = result.validation_evidence
-    assert [(c.id, c.passed) for c in record.checks] == [(CHECK, True)]
-
-
-def test_policy_required_check_not_named_by_the_task_still_checks_the_report(workspaces):
-    # The task names no check at all: the agent rule requires one, with the operator's
-    # fixed deliverables, and without the task's data it is refused before any work.
-    contract = _contract(
-        risk_policy={"risk_class": "low"}, validation_policy={"max_correction_cycles": 0}
-    )
-    result, *_ = _run(workspaces, [plan()], contract=contract, policy=_policy(checks=(CHECK,)))
-    assert result.failure_report.reason == "invalid_check_params"
-
-
-@pytest.mark.parametrize(
-    ("name", "value"),
-    [
-        ("report", "reconciliation_summary"),  # point the report check at the summary
-        ("report", "other_report"),
-        ("report", ""),
-        ("report", None),
-        ("summary", "report_path"),
-        ("summary", "other_summary"),
-    ],
-)
-def test_redirected_deliverable_parameters_are_refused(workspaces, name, value):
-    result, sink, backend = _run(
-        workspaces,
-        [*_writes(report=WRONG_SIGN), _final()],
-        contract=_checked({**DATA_ONLY, name: value}),
-    )
-    assert result.status is TaskStatus.FAILED
-    assert result.failure_report.reason == "invalid_check_params"
-    assert f"'{name}' is fixed by the operator" in result.failure_report.detail
-    assert backend.check_runs == [] and "task.started" not in sink.types()
-
-
-def test_a_task_without_the_report_deliverable_fails_validation(workspaces):
-    contract = _checked(DATA_ONLY).model_copy(
-        update={"deliverables": _checked(DATA_ONLY).deliverables[:1]}
-    )
-    result, *_ = _run(
-        workspaces,
-        [*_writes(report=None), final(reconciliation_summary="/out/summary.json")],
-        contract=contract,
-    )
-    assert result.status is TaskStatus.FAILED
-    assert "the report deliverable 'report_path' is not a file" in _deficiencies(result)
-
-
-def test_summary_only_validation_needs_its_own_authorised_check(workspaces):
-    # A workflow that legitimately checks the summary alone uses a separately registered
-    # check, which the operator's policy names; it cannot be had by dropping a parameter.
-    summary_only = "reconciliation.summary-only"
-    reg = _registry_with()
-    reg.add(
-        CheckSpec(
-            id=summary_only,
-            version=1,
-            digest=directory_digest(CHECK_DIR),
-            code_dir=CHECK_DIR,
-            command=("python3", "/check/check.py"),
-            params={
-                **{k: _registry_with().get(CHECK).params[k] for k in ("invoices", "payments")},
-                "summary": ParamRule(fixed="reconciliation_summary"),
-            },
-        )
-    )
-    classes = dict(DEFAULT_RISK_CLASSES)
-    classes["summary-only"] = RiskClass(checks=(summary_only,))
-    policy = GlobalPolicy(approval_at=None, risk_classes=tuple(classes.items()))
-    contract = _contract(
-        risk_policy={"risk_class": "summary-only"},
-        validation_policy={
-            "max_correction_cycles": 0,
-            "checks": [{"id": summary_only, "params": DATA_ONLY}],
-        },
-    )
-    result, _, backend = _run(
-        workspaces,
-        [*_writes(report=WRONG_SIGN), _final()],
-        contract=contract,
-        checks=reg,
-        policy=policy,
-    )
-    assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
-    assert "report" not in _check_params(backend)
-    # Under the financial class, naming the summary-only check does not displace the
-    # full check policy requires: without its data it is refused before any work ...
-    financial = {"risk_policy": {"risk_class": "financial"}}
-    result, *_ = _run(
-        workspaces,
-        [plan()],
-        contract=_contract(**financial, validation_policy=contract.validation_policy),
-        checks=reg,
-        policy=_policy(),
-    )
-    assert result.failure_report.reason == "invalid_check_params"
-    assert f"check {CHECK}: 'invoices' is required" in result.failure_report.detail
-    # ... and with it, the full check reads the report and rejects it.
-    both = {
-        "max_correction_cycles": 0,
-        "checks": [
-            {"id": summary_only, "params": DATA_ONLY},
-            {"id": CHECK, "params": DATA_ONLY},
-        ],
-    }
-    result, *_ = _run(
-        workspaces,
-        [*_writes(report=WRONG_SIGN), _final()],
-        contract=_contract(**financial, validation_policy=both),
-        checks=reg,
-        policy=_policy(),
-    )
-    assert result.status is TaskStatus.FAILED
-    assert "net_difference as 2,074.74" in _deficiencies(result)
-
-
-def test_shipped_example_fixes_the_checked_deliverables():
-    rules = load_config(EXAMPLE / "runtime.yaml").checks.get(CHECK).params
-    assert rules["summary"].fixed == "reconciliation_summary"
-    assert rules["report"].fixed == "report_path"
-    # And the shipped task declares both deliverables under those names.
-    task = load_task(EXAMPLE / "task.yaml")
-    assert {d.name for d in task.deliverables} >= {"reconciliation_summary", "report_path"}

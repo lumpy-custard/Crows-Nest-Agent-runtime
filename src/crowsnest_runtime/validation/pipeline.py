@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..core import schema
-from ..core.contracts import ArtifactRecord, CheckOutcome, TaskContract
+from ..core.contracts import ArtifactRecord, CheckOutcome, CoveredDeliverable, TaskContract
 from ..core.ports import CheckUnavailable, FileRejected, ValidationEnvironment
 from .checks import CheckSpec, run_check
 from .deterministic import check_deliverables
@@ -154,7 +154,7 @@ def validate_candidate(
         shared = [g.workspace_id for g in contract.capability_scope.shared_workspaces]
         for spec, params in checks:
             try:
-                passed, findings = run_check(
+                verdict = run_check(
                     env,
                     spec,
                     task_id=str(contract.task_id),
@@ -171,11 +171,16 @@ def validate_candidate(
                     id=spec.id,
                     version=spec.version,
                     digest=spec.digest,
-                    passed=passed,
-                    findings=findings,
+                    passed=verdict.passed,
+                    findings=verdict.findings,
+                    params=params,
+                    covered=tuple(
+                        CoveredDeliverable(deliverable=n, sha256=h)
+                        for n, h in sorted(verdict.checked.items())
+                    ),
                 )
             )
-            if not passed:
-                out.deficiencies.extend(f"check {spec.id}: {f}" for f in findings)
+            if not verdict.passed:
+                out.deficiencies.extend(f"check {spec.id}: {f}" for f in verdict.findings)
     out.passed = not out.deficiencies
     return out
