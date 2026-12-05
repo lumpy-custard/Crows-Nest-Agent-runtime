@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2–4.3: validation integrity
+## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2–4.4: validation integrity
 ### Added
 - **File deliverables.** `kind: artifact` (with `media_type`) and `kind: structured`. The runtime reads the file itself, rejects links, paths outside `/out`, non-regular, empty, oversized, non-UTF-8 and invalid JSON/CSV files, applies the schema to the content, and keeps an integrity-hashed copy. `Result.artifacts` is the manifest.
 - **Canonical structured results.** A structured deliverable is the content of the JSON file the agent's code wrote.
@@ -23,6 +23,16 @@
 - **Reference check: report figures are bound and signed (P4.1-01).** Each total is checked wherever it is stated with its label. Table amounts are read by column header for their own invoice. Signs, accounting negatives and shortfall/surplus words are enforced.
 - **Reference check: exact cents, no tolerance (P4.1-02).** It no longer accepts a `tolerance` parameter, and it refuses any parameter it does not know, failing closed. Re-pinned.
 - A policy-required check whose required parameters are missing is refused at admission (`invalid_check_params`) instead of failing validation afterwards.
+### Added (Phase 4.4, ADR-46: validation source integrity)
+- **Authoritative inputs.** A check parameter can be declared `input: {max_bytes}`, with the value `<workspace>/<path>`. At admission its workspace must be granted read-only; a write grant, or no grant, rejects the task with `protected_input_conflict`.
+- **Input snapshots.** Before the agent's first step, the runtime copies each input (no links, regular files, size-limited) to `inputs/<task_id>/` under the workspace root. That directory is never mounted into an agent worker, and a manifest records the SHA-256 hashes. Later attempts re-verify and reuse the snapshot and never capture again. An aliased writable workspace, an unsafe source, damage to the snapshot or an environment without snapshot support fails the task with `input_unavailable`.
+- **Checks judge the snapshot.** A check with inputs sees `/inputs` and not `/shared`. Its protocol input carries `inputs: {param: {ref, file, sha256}}`.
+- **Audit.** An `inputs.captured` event is emitted before the agent runs. Input records sit beside the artifact manifest in every validation record and validation event.
+- **Retention.** `prune` removes input snapshots of finished tasks under `outputs_days`.
+- **Regression tests.** `tests/test_source_integrity.py` includes the corrected mutation fixture. Two real-container tests are in `tests/test_docker_integration.py`.
+### Changed (Phase 4.4)
+- **Reference check.** It reads `invoices` and `payments` only from hash-verified snapshots, never from `/shared`. The shipped configuration declares both as inputs (10 MB each). Re-pinned.
+
 ### Added (Phase 4.3, ADR-45: mandatory validation coverage)
 - **Deliverable-bound check parameters.** A parameter rule can declare `deliverable: {kinds, media_types}`. At admission, the deliverable it names must be declared, required and of an accepted kind. Otherwise the task is rejected with `insufficient_validation_coverage`, so mandatory deliverables cannot be removed, made optional or downgraded to unverified values.
 - **Coverage in check verdicts.** The protocol v1 verdict gains an optional `checked` list (`deliverable`, `sha256`). A pass from a check with deliverable-bound parameters counts only if it confirms every such deliverable, with the hash of the runtime's evidence copy. Otherwise validation fails closed.

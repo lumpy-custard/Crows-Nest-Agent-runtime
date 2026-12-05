@@ -24,7 +24,14 @@ Protocol (version 1). Input on stdin::
                    "file": "/evidence/<name>/<file>", "sha256": "..."},
         "<name>": {"kind": "artifact", "media_type": "text/markdown",
                    "file": "/evidence/<name>/<file>", "sha256": "..."}},
-     "shared": {"<workspace id>": "/shared/<workspace id>"}}
+     "shared": {"<workspace id>": "/shared/<workspace id>"},
+     "inputs": {"<param>": {"ref": "<workspace>/<path>", "file": "/inputs/<file>",
+                            "sha256": "..."}}}
+
+``inputs`` (ADR-46) carries the parameters the operator declared as authoritative
+inputs. They are snapshots taken before the agent ran. A check with such
+parameters sees ``/inputs`` and not ``/shared`` (``shared`` is then empty), so it
+always judges against the original data.
 
 Output on stdout, exit code 0::
 
@@ -53,6 +60,11 @@ that deliverable must exist in the contract, be required and be of an accepted
 kind (``coverage_problems``), so a task cannot drop, weaken or downgrade what
 the operator's check must examine. After the run, the check's verdict must
 confirm it examined those deliverables (``verify_coverage``).
+
+Inputs (ADR-46). A string parameter can be declared an authoritative input
+(``input``): its value is ``<workspace id>/<relative path>`` in a workspace the
+task grants read-only. The runtime snapshots it before the agent runs, and the
+check judges against that snapshot.
 """
 
 from __future__ import annotations
@@ -84,6 +96,39 @@ class CheckParamsError(ValueError):
 
 
 DELIVERABLE_KINDS = ("value", "artifact", "structured")
+_WORKSPACE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PATH_PART = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$")
+MAX_INPUT_BYTES = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class InputRule:
+    """The parameter names an authoritative validation input (ADR-46)."""
+
+    max_bytes: int = 50_000_000
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.max_bytes <= MAX_INPUT_BYTES:
+            raise CheckRegistryError(f"input max_bytes must be between 1 and {MAX_INPUT_BYTES}")
+
+
+def parse_input_ref(value: str) -> tuple[str, str]:
+    """``<workspace id>/<relative path>`` -> (workspace, path), or CheckParamsError.
+
+    Conservative on purpose: no absolute paths, no ``.`` or ``..``, no hidden files,
+    no empty parts, no backslashes or control characters.
+    """
+    workspace, sep, path = value.partition("/")
+    parts = path.split("/") if path else []
+    if (
+        not sep
+        or not _WORKSPACE_ID.match(workspace)
+        or not parts
+        or len(value) > 1_024
+        or not all(_PATH_PART.match(p) and p not in (".", "..") for p in parts)
+    ):
+        raise CheckParamsError("must be <workspace id>/<relative path> of a file")
+    return workspace, path
 
 
 @dataclass(frozen=True)
@@ -123,10 +168,15 @@ class ParamRule:
     maximum: Decimal | None = None
     max_length: int = MAX_PARAM_STRING
     deliverable: DeliverableRule | None = None
+    input: InputRule | None = None
 
     def __post_init__(self) -> None:
         if self.deliverable is not None and self.type != "string":
             raise CheckRegistryError("only a string parameter can name a deliverable")
+        if self.input is not None and self.type != "string":
+            raise CheckRegistryError("only a string parameter can name an input")
+        if self.input is not None and self.deliverable is not None:
+            raise CheckRegistryError("a parameter names a deliverable or an input, not both")
         if self.fixed is not None and self.default is not None:
             raise CheckRegistryError("a parameter cannot have both fixed and default")
         if self.type not in ("decimal", "integer") and (
@@ -185,6 +235,8 @@ class ParamRule:
                 raise CheckParamsError(f"is longer than {self.max_length} characters")
             if self.pattern is not None and re.fullmatch(self.pattern, value) is None:
                 raise CheckParamsError("does not match the operator's pattern")
+            if self.input is not None:
+                parse_input_ref(value)
             out = value
         if check_enum and self.enum is not None:
             allowed = [self.normalise(v, check_enum=False) for v in self.enum]
@@ -295,6 +347,19 @@ class CheckSpec:
             for n, r in sorted(self.params.items())
             if r.deliverable is not None and isinstance(params.get(n), str)
         }
+
+    def input_refs(self, params: Mapping[str, Any]) -> dict[str, tuple[str, str, int]]:
+        """Parameter -> (workspace, path, max_bytes) for each authoritative input in use."""
+        out = {}
+        for n, r in sorted(self.params.items()):
+            if r.input is not None and isinstance(params.get(n), str):
+                workspace, path = parse_input_ref(params[n])
+                out[n] = (workspace, path, r.input.max_bytes)
+        return out
+
+    @property
+    def has_inputs(self) -> bool:
+        return any(r.input is not None for r in self.params.values())
 
     def coverage_problems(self, params: Mapping[str, Any], deliverables: Any) -> list[str]:
         """Why the contract's deliverables cannot give this check its coverage (ADR-45).
@@ -434,15 +499,25 @@ def run_check(
     deliverables: dict[str, Any],
     shared: list[str],
     cycle: int,
+    inputs: Mapping[str, Any] | None = None,
 ) -> Verdict:
+    """``inputs`` maps input references to their ``InputRecord`` snapshots (ADR-46)."""
     check.verify()  # tampering after registration stops the run
+    snapshot = check.has_inputs
+    given: dict[str, Any] = {}
+    for param, (workspace, path, _) in check.input_refs(params).items():
+        rec = (inputs or {}).get(f"{workspace}/{path}")
+        if rec is None:
+            raise CheckUnavailable(f"check {check.id}: input {param!r} was not captured")
+        given[param] = {"ref": rec.ref, "file": f"/inputs/{rec.file}", "sha256": rec.sha256}
     payload = {
         "protocol": PROTOCOL,
         "check": {"id": check.id, "version": check.version},
         "task_id": task_id,
         "params": params,
         "deliverables": deliverables,
-        "shared": {w: f"/shared/{w}" for w in shared},
+        "shared": {} if snapshot else {w: f"/shared/{w}" for w in shared},
+        "inputs": given,
     }
     res = env.run_check(
         CheckRun(
@@ -454,6 +529,7 @@ def run_check(
             stdin=json.dumps(payload),
             cycle=cycle,
             timeout_s=check.timeout_s,
+            snapshot_inputs=snapshot,
         )
     )
     if res.timed_out:

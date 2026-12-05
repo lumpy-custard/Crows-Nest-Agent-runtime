@@ -297,9 +297,10 @@ def test_correct_result_completes_with_canonical_content_and_manifest(workspaces
     assert passed["evidence"]["artifacts"][0]["sha256"] == manifest["reconciliation_summary"].sha256
     completed = sink.of_type("task.completed")[0].payload
     assert {a["name"] for a in completed["artifacts"]} == set(manifest)
-    # The check saw evidence, the granted data and its own code - nothing else.
+    # The check saw evidence, the snapshot of its authoritative inputs and its own
+    # code - not the live shared workspace (ADR-46), and nothing else.
     [check_run] = backend.check_runs
-    assert check_run["mounts"] == {"/evidence", "/check", "/shared/recon"}
+    assert check_run["mounts"] == {"/evidence", "/check", "/inputs"}
 
 
 # --- VAL-10: the observed acceptance failures --------------------------------------

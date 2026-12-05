@@ -165,7 +165,8 @@ class RetentionConfig(_Strict):
     tasks_days: int | None = Field(default=None, ge=1)
     # Records of Backbone deliveries (used for dedupe; keep longer than redelivery).
     inbox_days: int | None = Field(default=None, ge=1)
-    # Retained worker outputs of finished tasks, and CLI result files.
+    # Retained worker outputs and input snapshots (ADR-46) of finished tasks, and CLI
+    # result files.
     outputs_days: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
@@ -225,6 +226,13 @@ class CheckDeliverableConfig(_Strict):
     ) = None
 
 
+class CheckInputConfig(_Strict):
+    """The parameter names an authoritative validation input (ADR-46): a file in a
+    workspace the task grants read-only, snapshotted before the agent runs."""
+
+    max_bytes: int = Field(default=50_000_000, ge=1, le=1_000_000_000)
+
+
 class CheckParamConfig(_Strict):
     """The operator's rule for one check parameter (ADR-44). A task may choose a
     value only within it; ``fixed`` values cannot be changed at all.
@@ -242,11 +250,13 @@ class CheckParamConfig(_Strict):
     max_length: int = Field(default=1_000, ge=1, le=100_000)
     # The value names a deliverable the check must examine, of these kinds (ADR-45).
     deliverable: CheckDeliverableConfig | None = None
+    # The value is "<workspace>/<path>" of an authoritative input (ADR-46).
+    input: CheckInputConfig | None = None
 
     def rule(self):
         from decimal import Decimal, InvalidOperation
 
-        from ..validation.checks import DeliverableRule, ParamRule
+        from ..validation.checks import DeliverableRule, InputRule, ParamRule
 
         def bound(v: str | int | None) -> Decimal | None:
             if v is None:
@@ -277,6 +287,7 @@ class CheckParamConfig(_Strict):
                 if self.deliverable.media_types is None
                 else tuple(self.deliverable.media_types),
             ),
+            input=None if self.input is None else InputRule(max_bytes=self.input.max_bytes),
         )
 
 

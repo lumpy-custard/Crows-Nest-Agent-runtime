@@ -491,7 +491,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         return 0
     store = cfg.build_store()
     try:
-        removed_dirs = removed_files = 0
+        removed_dirs = removed_files = removed_inputs = 0
         if ret.outputs_days is not None:
             cutoff = before(ret.outputs_days)
             finished = {
@@ -505,6 +505,15 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 for d in tasks_root.iterdir():
                     if d.is_dir() and not d.is_symlink() and d.name in finished:
                         removed_dirs += 1
+                        if args.apply:
+                            shutil.rmtree(d)
+            # Input snapshots (ADR-46) are the evidence the outputs were validated
+            # against: same window, finished tasks only (a paused task still needs its own).
+            inputs_root = cfg.resolve(cfg.runtime.execution.workspace_root) / "inputs"
+            if inputs_root.is_dir():
+                for d in inputs_root.iterdir():
+                    if d.is_dir() and not d.is_symlink() and d.name in finished:
+                        removed_inputs += 1
                         if args.apply:
                             shutil.rmtree(d)
             results = cfg.resolve(cfg.runtime.results_dir)
@@ -527,7 +536,11 @@ def cmd_prune(args: argparse.Namespace) -> int:
         store.close()
     verb = "removed" if args.apply else "would remove"
     parts = [f"{n} {k}" for k, n in counts.items()]
-    parts += [f"{removed_dirs} task output dir(s)", f"{removed_files} result file(s)"]
+    parts += [
+        f"{removed_dirs} task output dir(s)",
+        f"{removed_inputs} input snapshot dir(s)",
+        f"{removed_files} result file(s)",
+    ]
     _out(f"{verb}: " + ", ".join(parts))
     if not args.apply:
         _out("dry run: pass --apply to delete")

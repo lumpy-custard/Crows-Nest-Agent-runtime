@@ -34,6 +34,7 @@ from .contracts import (
     ActionRecord,
     Checkpoint,
     FailureReport,
+    InputRecord,
     ResourceUsage,
     Result,
     SideEffectLevel,
@@ -50,6 +51,8 @@ from .ports import (
     EnvironmentProvider,
     EnvironmentRequest,
     EventSink,
+    InputRequest,
+    InputUnavailable,
     Message,
     ModelRef,
     ModelRequest,
@@ -110,6 +113,9 @@ class _Run:
     # Registered checks this task's results must pass, with their parameters (ADR-43).
     checks: list[tuple[CheckSpec, dict[str, Any]]] = field(default_factory=list)
     evidence: list[ValidationRecord] = field(default_factory=list)
+    # Authoritative validation inputs to snapshot, and their snapshots (ADR-46).
+    input_requests: list[InputRequest] = field(default_factory=list)
+    inputs: dict[str, InputRecord] = field(default_factory=dict)
 
     def usage(self) -> ResourceUsage:
         return ResourceUsage(
@@ -309,6 +315,31 @@ class AgentRuntime:
             raise reject(
                 "environment_unavailable", "shared workspaces need an execution environment"
             )
+        # Authoritative validation inputs (ADR-46): the agent must not be able to change
+        # the data its own work is judged against.
+        grants = {g.workspace_id: g.mode for g in contract.capability_scope.shared_workspaces}
+        requests: dict[str, InputRequest] = {}
+        for spec, params in checks:
+            for param, (workspace, path, max_bytes) in spec.input_refs(params).items():
+                mode = grants.get(workspace)
+                if mode is None:
+                    raise reject(
+                        "protected_input_conflict",
+                        f"check {spec.id}: input {param!r} is in workspace {workspace!r}, "
+                        "which the task does not grant",
+                    )
+                if mode != "read":
+                    raise reject(
+                        "protected_input_conflict",
+                        f"check {spec.id}: input {param!r} is in workspace {workspace!r}, "
+                        "which the task grants with write access; authoritative validation "
+                        "inputs must be read-only",
+                    )
+                req = InputRequest(workspace=workspace, path=path, max_bytes=max_bytes)
+                if req.ref in requests:
+                    max_bytes = min(max_bytes, requests[req.ref].max_bytes)
+                    req = InputRequest(workspace=workspace, path=path, max_bytes=max_bytes)
+                requests[req.ref] = req
         run = _Run(
             contract=contract,
             definition=definition,
@@ -317,6 +348,7 @@ class AgentRuntime:
             emit=emit,
             journal=journal,
             checks=checks,  # type: ignore[arg-type]
+            input_requests=sorted(requests.values(), key=lambda r: r.ref),
         )
         emit.emit(
             "task.started",
@@ -344,6 +376,28 @@ class AgentRuntime:
         except Exception as exc:  # noqa: BLE001
             raise self._fail(run, "environment_error", f"{type(exc).__name__}: {exc}") from None
         run.emit.emit("environment.ready", run.environment.describe())
+        if run.input_requests:
+            self._capture_inputs(run)
+
+    def _capture_inputs(self, run: _Run) -> None:
+        """Snapshot the authoritative validation inputs before the agent's first step,
+        or re-verify the snapshot taken by an earlier attempt (ADR-46)."""
+        snapshot = getattr(run.environment, "snapshot_inputs", None)
+        if not callable(snapshot):
+            raise self._fail(
+                run,
+                "input_unavailable",
+                "the execution environment cannot protect validation inputs",
+            )
+        try:
+            records = snapshot(str(run.contract.task_id), list(run.input_requests))
+        except InputUnavailable as exc:
+            raise self._fail(run, "input_unavailable", str(exc)) from None
+        run.inputs = {r.ref: r for r in records}
+        run.emit.emit(
+            "inputs.captured",
+            {"inputs": [r.model_dump(exclude={"retained"}) for r in records]},
+        )
 
     def _release(self, run: _Run) -> None:
         env = run.environment
@@ -783,7 +837,12 @@ class AgentRuntime:
         run.emit.emit("result.proposed", {"deliverables": sorted(response.deliverables)})
         env = run.environment if isinstance(run.environment, ValidationEnvironment) else None
         report = validate_candidate(
-            run.contract, response.deliverables, env=env, checks=run.checks, cycle=run.corrections
+            run.contract,
+            response.deliverables,
+            env=env,
+            checks=run.checks,
+            cycle=run.corrections,
+            inputs=run.inputs,
         )
         checks = list(report.stages)
         deficiencies = list(report.deficiencies)
@@ -888,6 +947,7 @@ class AgentRuntime:
             stages=tuple(stages),
             deficiencies=tuple(d[:1_000] for d in deficiencies[:100]),
             artifacts=tuple(report.artifacts),
+            inputs=tuple(sorted(run.inputs.values(), key=lambda r: r.ref)),
             checks=tuple(report.checks),
             reviewer=reviewer,
         )
@@ -1198,6 +1258,7 @@ def _evidence(record: ValidationRecord) -> dict[str, Any]:
             a.model_dump(include={"name", "path", "sha256", "bytes", "media_type"})
             for a in record.artifacts
         ],
+        "inputs": [i.model_dump(exclude={"retained"}) for i in record.inputs],
         "checks": [c.model_dump() for c in record.checks],
         "reviewer": record.reviewer,
     }

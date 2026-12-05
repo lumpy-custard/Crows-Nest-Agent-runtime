@@ -47,6 +47,7 @@ from crowsnest_runtime.execution.workspace import WorkspaceManager
 from crowsnest_runtime.validation.checks import (
     CheckParamsError,
     CheckRegistryError,
+    InputRule,
     ParamRule,
     directory_digest,
     resolve_params,
@@ -107,6 +108,18 @@ def workspaces(tmp_path):
     return wm
 
 
+def snapshots(directory: Path) -> dict[str, Any]:
+    """Input entries as the runtime builds them: snapshot files with hashes (ADR-46)."""
+    return {
+        name: {
+            "ref": f"r/{name}.csv",
+            "file": str(directory / f"{name}.csv"),
+            "sha256": hashlib.sha256((directory / f"{name}.csv").read_bytes()).hexdigest(),
+        }
+        for name in ("invoices", "payments")
+    }
+
+
 def evidence(tmp: Path, summary: Any, report: str | None) -> dict[str, Any]:
     """Deliverable entries as the runtime builds them: evidence copies with hashes."""
     raw = json.dumps(summary).encode()
@@ -154,7 +167,8 @@ def judge(
         if params is not None
         else {**PARAMS, "invoices": "r/invoices.csv", "payments": "r/payments.csv"},
         "deliverables": deliverables,
-        "shared": {"r": str(shared)},
+        "shared": {},
+        "inputs": snapshots(shared),
     }
     return subprocess.run(
         [sys.executable, "-I", "-B", str(CHECK_DIR / "check.py")],
@@ -554,8 +568,8 @@ def test_policy_required_checks_get_operator_defaults(workspaces):
     # A check the task does not name runs with the operator's defaults and fixed values.
     rules = {
         **_registry_with().get(CHECK).params,
-        "invoices": ParamRule(fixed="recon/invoices.csv"),
-        "payments": ParamRule(fixed="recon/payments.csv"),
+        "invoices": ParamRule(fixed="recon/invoices.csv", input=InputRule()),
+        "payments": ParamRule(fixed="recon/payments.csv", input=InputRule()),
         "report": ParamRule(fixed="report_path"),
     }
     contract = _contract(validation_policy={"max_correction_cycles": 0})
