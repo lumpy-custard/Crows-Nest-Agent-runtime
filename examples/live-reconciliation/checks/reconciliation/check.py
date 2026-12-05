@@ -43,7 +43,8 @@ validation fails closed.
 Defence in depth (ADR-45): the check reads only the runtime's evidence copies,
 verifies each against the SHA-256 the runtime recorded, and confirms that a
 structured summary's value is that file's content. Its verdict lists what it
-examined ("checked"), so the runtime can confirm the coverage.
+examined ("checked"): the deliverables and the input snapshots, with their
+hashes, so the runtime can confirm the coverage and the input evidence.
 """
 
 from __future__ import annotations
@@ -493,6 +494,8 @@ def judge(request: dict) -> int:
         )
     except (OSError, KeyError, ValueError) as exc:
         raise CannotJudge(f"cannot load source data: {exc}") from None
+    # Bind the verdict to the input evidence it was reached on (ADR-46).
+    checked.extend({"input": n, "sha256": inputs[n]["sha256"]} for n in ("invoices", "payments"))
 
     entry = deliverables.get(summary_name)
     if entry is None:

@@ -24,7 +24,7 @@ checks:
     description: Recomputes the reconciliation from the source CSVs and checks summary and report.
     path: checks/reconciliation
     command: [python3, /check/check.py]
-    sha256: 82c3b6223297f2c35188100e42e73ff9eb38fd113e430994b7c1024f8e4269b8
+    sha256: 2804d7b50e0dc1d7fbc60a65cfd70ad84a44af78686ed5f3e0aaa6b5b9e98f7b
     timeout_seconds: 60
     # What a task may choose (ADR-44): only which data to reconcile. Nothing
     # else, so no task can loosen a comparison: amounts are compared in exact
@@ -62,6 +62,9 @@ execution:
   workspace_root: ../../var/live/workspaces
   command_timeout_seconds: 60
   max_output_chars: 4000      # keep tool output small for an 8B model's context
+  # Input evidence (ADR-46): limits on the snapshot of a task's authoritative inputs.
+  # Starting points for review, not established requirements.
+  input_evidence: {max_file_bytes: 104857600, max_total_bytes: 1073741824, max_files: 1000}
 
 models:
   - ref: {provider: crowsnest-gateway, name: quark-reconciliation}

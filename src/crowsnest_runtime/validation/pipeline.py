@@ -78,7 +78,7 @@ def validate_candidate(
     env: ValidationEnvironment | None,
     checks: list[tuple[CheckSpec, dict[str, Any]]],
     cycle: int,
-    inputs: dict[str, Any] | None = None,
+    inputs: Any = None,  # the task's InputEvidence (ADR-46)
 ) -> PipelineResult:
     out = PipelineResult(passed=False)
 

@@ -25,24 +25,27 @@ Protocol (version 1). Input on stdin::
         "<name>": {"kind": "artifact", "media_type": "text/markdown",
                    "file": "/evidence/<name>/<file>", "sha256": "..."}},
      "shared": {"<workspace id>": "/shared/<workspace id>"},
-     "inputs": {"<param>": {"ref": "<workspace>/<path>", "file": "/inputs/<file>",
-                            "sha256": "..."}}}
+     "inputs": {"<param>": {"ref": "<workspace>/<path>",
+                            "file": "/inputs/<workspace>/<path>", "sha256": "..."}},
+     "input_evidence": {"snapshot_id": "...", "manifest_sha256": "..."}}
 
 ``inputs`` (ADR-46) carries the parameters the operator declared as authoritative
 inputs. They are snapshots taken before the agent ran. A check with such
 parameters sees ``/inputs`` and not ``/shared`` (``shared`` is then empty), so it
-always judges against the original data.
+always judges against the original data. ``input_evidence`` identifies the
+task's input evidence manifest (absent for checks without inputs).
 
 Output on stdout, exit code 0::
 
     {"passed": true|false, "findings": ["...", ...],
-     "checked": [{"deliverable": "<name>", "sha256": "..."}, ...]}
+     "checked": [{"deliverable": "<name>", "sha256": "..."},
+                 {"input": "<param>", "sha256": "..."}, ...]}
 
-``checked`` names the deliverables the check actually examined, with the hash of
-the evidence copy it read (``sha256`` is omitted for value deliverables). It is
-optional, except that a check with deliverable-bound parameters (ADR-45) must
-confirm every deliverable those parameters name, with the right hash, before a
-``passed: true`` counts.
+``checked`` names the deliverables and inputs the check actually examined, with
+the hash of the copy it read (``sha256`` is omitted for value deliverables). It is
+optional, except that a ``passed: true`` counts only if the check confirms every
+deliverable its deliverable-bound parameters name (ADR-45) and every input its
+input parameters name (ADR-46), each with the hash the runtime recorded.
 
 Anything else (non-zero exit, timeout, invalid output, a pass without the
 required coverage) means the check could not give a verdict, and validation
@@ -80,6 +83,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
+from ..core.contracts import InputEvidence
 from ..core.ports import CheckRun, CheckUnavailable, ValidationEnvironment
 
 PROTOCOL = 1
@@ -177,6 +181,11 @@ class ParamRule:
             raise CheckRegistryError("only a string parameter can name an input")
         if self.input is not None and self.deliverable is not None:
             raise CheckRegistryError("a parameter names a deliverable or an input, not both")
+        if self.input is not None and not (
+            self.required or self.fixed is not None or self.default is not None
+        ):
+            # Protection must not be switched off by leaving the input out.
+            raise CheckRegistryError("an input parameter must be required, fixed or defaulted")
         if self.fixed is not None and self.default is not None:
             raise CheckRegistryError("a parameter cannot have both fixed and default")
         if self.type not in ("decimal", "integer") and (
@@ -427,22 +436,34 @@ class Verdict:
     findings: tuple[str, ...]
     # Deliverable name -> hash of the evidence copy the check says it examined.
     checked: Mapping[str, str | None] = field(default_factory=dict, hash=False)
+    # Input parameter -> hash of the input snapshot the check says it judged against.
+    checked_inputs: Mapping[str, str | None] = field(default_factory=dict, hash=False)
 
 
-def _parse_checked(check: CheckSpec, raw: Any) -> dict[str, str | None]:
+def _parse_checked(
+    check: CheckSpec, raw: Any
+) -> tuple[dict[str, str | None], dict[str, str | None]]:
     if raw is None:
-        return {}
+        return {}, {}
     if not isinstance(raw, list):
         raise CheckUnavailable(f"check {check.id} verdict 'checked' is not a list")
     out: dict[str, str | None] = {}
+    inputs: dict[str, str | None] = {}
     for item in raw[:200]:
-        if not isinstance(item, dict) or not isinstance(item.get("deliverable"), str):
-            raise CheckUnavailable(f"check {check.id} verdict 'checked' entry has no deliverable")
+        if not isinstance(item, dict):
+            raise CheckUnavailable(f"check {check.id} verdict 'checked' entry is not an object")
         sha = item.get("sha256")
         if sha is not None and not isinstance(sha, str):
             raise CheckUnavailable(f"check {check.id} verdict 'checked' sha256 is not a string")
-        out[item["deliverable"]] = sha
-    return out
+        if isinstance(item.get("deliverable"), str):
+            out[item["deliverable"]] = sha
+        elif isinstance(item.get("input"), str):
+            inputs[item["input"]] = sha
+        else:
+            raise CheckUnavailable(
+                f"check {check.id} verdict 'checked' entry names no deliverable or input"
+            )
+    return out, inputs
 
 
 def verify_coverage(
@@ -467,6 +488,24 @@ def verify_coverage(
             )
 
 
+def verify_inputs(
+    check: CheckSpec, given: Mapping[str, Mapping[str, Any]], verdict: Verdict
+) -> None:
+    """A pass counts only if the check judged against the task's input evidence
+    (ADR-46): every input parameter confirmed, with the snapshot's hash."""
+    if not verdict.passed:
+        return
+    for param, entry in given.items():
+        if param not in verdict.checked_inputs:
+            raise CheckUnavailable(
+                f"check {check.id} passed without confirming it judged against input {param!r}"
+            )
+        if verdict.checked_inputs[param] != entry["sha256"]:
+            raise CheckUnavailable(
+                f"check {check.id} judged against a different {param!r} than the input evidence"
+            )
+
+
 def parse_verdict(check: CheckSpec, stdout: str) -> tuple[bool, tuple[str, ...]]:
     verdict = parse_full_verdict(check, stdout)
     return verdict.passed, verdict.findings
@@ -487,7 +526,8 @@ def parse_full_verdict(check: CheckSpec, stdout: str) -> Verdict:
         findings += (f"... and {len(raw) - MAX_FINDINGS} more",)
     if not data["passed"] and not findings:
         findings = ("failed without stating a finding",)
-    return Verdict(data["passed"], findings, _parse_checked(check, data.get("checked")))
+    checked, checked_inputs = _parse_checked(check, data.get("checked"))
+    return Verdict(data["passed"], findings, checked, checked_inputs)
 
 
 def run_check(
@@ -499,14 +539,15 @@ def run_check(
     deliverables: dict[str, Any],
     shared: list[str],
     cycle: int,
-    inputs: Mapping[str, Any] | None = None,
+    inputs: InputEvidence | None = None,
 ) -> Verdict:
-    """``inputs`` maps input references to their ``InputRecord`` snapshots (ADR-46)."""
+    """``inputs`` is the task's input evidence (ADR-46)."""
     check.verify()  # tampering after registration stops the run
     snapshot = check.has_inputs
     given: dict[str, Any] = {}
+    records = {f.ref: f for f in inputs.files} if inputs is not None else {}
     for param, (workspace, path, _) in check.input_refs(params).items():
-        rec = (inputs or {}).get(f"{workspace}/{path}")
+        rec = records.get(f"{workspace}/{path}")
         if rec is None:
             raise CheckUnavailable(f"check {check.id}: input {param!r} was not captured")
         given[param] = {"ref": rec.ref, "file": f"/inputs/{rec.file}", "sha256": rec.sha256}
@@ -519,6 +560,11 @@ def run_check(
         "shared": {} if snapshot else {w: f"/shared/{w}" for w in shared},
         "inputs": given,
     }
+    if snapshot and inputs is not None:
+        payload["input_evidence"] = {
+            "snapshot_id": str(inputs.snapshot_id),
+            "manifest_sha256": inputs.manifest_sha256,
+        }
     res = env.run_check(
         CheckRun(
             check_id=check.id,
@@ -539,4 +585,5 @@ def run_check(
         raise CheckUnavailable(f"check {check.id} exited with {res.exit_code}: {tail}")
     verdict = parse_full_verdict(check, res.stdout)
     verify_coverage(check, params, deliverables, verdict)
+    verify_inputs(check, given, verdict)
     return verdict

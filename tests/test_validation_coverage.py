@@ -597,10 +597,11 @@ def test_reference_check_confirms_what_it_examined(tmp_path):
     assert proc.returncode == 0, proc.stderr
     verdict = json.loads(proc.stdout)
     assert verdict["passed"]
-    assert {c["deliverable"] for c in verdict["checked"]} == {
+    assert {c["deliverable"] for c in verdict["checked"] if "deliverable" in c} == {
         "reconciliation_summary",
         "report_path",
     }
+    assert {c["input"] for c in verdict["checked"] if "input" in c} == {"invoices", "payments"}
 
 
 def _drop_report(p, t):

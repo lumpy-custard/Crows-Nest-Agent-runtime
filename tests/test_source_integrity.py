@@ -22,11 +22,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import MODEL, FixedClock, activate, make_definition, plan
+from conftest import MODEL, FixedClock, activate, final, make_definition, plan
 from test_result_integrity import (
     AGENT,
     CHECK,
@@ -49,6 +50,7 @@ from crowsnest_runtime import AgentRuntime, InMemoryRegistry, TaskStatus
 from crowsnest_runtime.adapters.models import FixedModelRouter, ScriptedModel
 from crowsnest_runtime.adapters.sinks import InMemoryEventSink
 from crowsnest_runtime.config import ConfigError, load_config
+from crowsnest_runtime.core.journal import Control, InMemoryJournal
 from crowsnest_runtime.core.ports import InputRequest, InputUnavailable
 from crowsnest_runtime.execution.environment import ContainerEnvironmentProvider
 from crowsnest_runtime.execution.inputs import MANIFEST, InputStore
@@ -299,12 +301,16 @@ def test_checks_without_input_rules_keep_their_shared_view(workspaces, tmp_path)
 # --- VAL-21: immutable snapshots, judged by the check ---------------------------------------
 
 
-def test_inputs_are_captured_before_the_agent_and_kept_out_of_its_reach(workspaces):
+def test_inputs_are_captured_before_the_agent_and_it_works_on_the_snapshot(workspaces):
     seen: dict[str, Any] = {}
 
     def first_step(request):
         # By the agent's first step the snapshot exists and the event was emitted.
-        seen["snapshots"] = sorted(p.name for p in workspaces.inputs_dir(task).iterdir())
+        seen["files"] = sorted(
+            str(p.relative_to(workspaces.inputs_dir(task)))
+            for p in workspaces.inputs_dir(task).rglob("*")
+            if p.is_file()
+        )
         return plan("compute", "write")
 
     contract = _task()
@@ -313,21 +319,35 @@ def test_inputs_are_captured_before_the_agent_and_kept_out_of_its_reach(workspac
         workspaces, [first_step, *_writes()[1:], _final()], contract=contract
     )
     assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
-    assert MANIFEST in seen["snapshots"] and len(seen["snapshots"]) == 3
-    assert sink.types().index("inputs.captured") < sink.types().index("validation.passed")
-    captured = sink.of_type("inputs.captured")[0].payload["inputs"]
-    assert {i["ref"] for i in captured} == {"recon/invoices.csv", "recon/payments.csv"}
-    assert all("retained" not in i for i in captured)  # no host paths in events
-    # No agent worker mounts the snapshots; snapshots are private to the runtime.
+    assert seen["files"] == [
+        "files/recon/invoices.csv",
+        "files/recon/payments.csv",
+        MANIFEST,
+    ]
+    types = sink.types()
+    assert types.index("inputs.captured") < types.index("validation.passed")
+    captured = sink.of_type("inputs.captured")[0].payload
+    assert {i["ref"] for i in captured["files"]} == {"recon/invoices.csv", "recon/payments.csv"}
+    assert captured["snapshot_id"] and captured["manifest_sha256"]
+    assert all("retained" not in i for i in captured["files"])  # no host paths in events
+    # The agent's worker sees the snapshot read-only, both at /inputs and in place of
+    # the live source workspace, which it cannot reach at all; the manifest is
+    # mounted into no worker.
     inputs_dir = workspaces.inputs_dir(task)
+    live = workspaces.root / "shared" / "recon"
+    agent = backend.started[0]
+    mounts = {m.target: m for m in agent.mounts}
+    assert Path(mounts["/shared/recon"].source) == inputs_dir / "files" / "recon"
+    assert Path(mounts["/inputs"].source) == inputs_dir / "files"
+    assert mounts["/shared/recon"].read_only and mounts["/inputs"].read_only
     for spec in backend.started:
-        if spec.labels.get("io.crowsnest.runtime.role") == "check":
-            continue
         for m in spec.mounts:
-            assert inputs_dir != Path(m.source) and inputs_dir not in Path(m.source).parents
+            src = Path(m.source)
+            assert src != live and live not in src.parents
+            assert src != inputs_dir and src != inputs_dir / MANIFEST
     assert stat.S_IMODE(inputs_dir.stat().st_mode) == 0o700
-    for f in inputs_dir.iterdir():
-        assert stat.S_IMODE(f.stat().st_mode) == 0o600
+    for f in inputs_dir.rglob("*"):
+        assert stat.S_IMODE(f.stat().st_mode) == (0o700 if f.is_dir() else 0o600)
 
 
 @pytest.mark.parametrize("how", ["modify", "delete", "replace"])
@@ -479,19 +499,23 @@ class Crash(BaseException):
     """A worker dying mid-task."""
 
 
-def _runtime(workspaces, script, sink=None):
+def _runtime(workspaces, script, sink=None, *, limits=None, checks=None, policy=None):
     reg = InMemoryRegistry()
     activate(reg, make_definition(name=AGENT))
     return AgentRuntime(
         registry=reg,
         models=FixedModelRouter({MODEL: ScriptedModel(script)}),
         environment=ContainerEnvironmentProvider(
-            LocalCheckBackend(), workspaces, image="worker:test", user="1000:1000"
+            LocalCheckBackend(),
+            workspaces,
+            image="worker:test",
+            user="1000:1000",
+            input_limits=limits,
         ),
         events=sink or InMemoryEventSink(),
         clock=FixedClock(),
-        global_policy=_policy(),
-        checks=_registry_with(),
+        global_policy=policy or _policy(),
+        checks=checks or _registry_with(),
     )
 
 
@@ -502,9 +526,11 @@ def _crash(request):
 @pytest.mark.parametrize("result_from", ["original", "modified"])
 def test_recovery_uses_the_original_snapshot(workspaces, result_from):
     contract = _task()
+    journal = InMemoryJournal()  # the durable task state, shared by both attempts
     # Attempt 1 captures the inputs, then its worker dies.
     with pytest.raises(Crash):
-        _runtime(workspaces, [plan("compute", "write"), _crash]).run(contract)
+        _runtime(workspaces, [plan("compute", "write"), _crash]).run(contract, journal)
+    bound = journal.checkpoints[-1].input_evidence
     # Between attempts the source changes.
     _source(workspaces).write_text(MODIFIED_PAYMENTS)
     # Attempt 2 re-verifies and reuses the snapshot; it never captures again.
@@ -513,9 +539,12 @@ def test_recovery_uses_the_original_snapshot(workspaces, result_from):
     )
     sink = InMemoryEventSink()
     result = _runtime(workspaces, [*_writes(summary=summary, report=report), _final()], sink).run(
-        contract
+        contract, journal
     )
+    assert "inputs.verified" in sink.types() and "inputs.captured" not in sink.types()
+    assert result.input_evidence == bound
     [record] = result.validation_evidence
+    assert record.input_snapshot_id == bound.snapshot_id
     assert {i.ref: i.sha256 for i in record.inputs}["recon/payments.csv"] == _original_sha()
     if result_from == "original":
         assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
@@ -524,74 +553,254 @@ def test_recovery_uses_the_original_snapshot(workspaces, result_from):
         assert "total_received is 17373.35" in _deficiencies(result)
 
 
-@pytest.mark.parametrize("damage", ["delete", "tamper", "manifest"])
+def test_a_crash_before_the_first_step_reuses_the_bound_snapshot(workspaces):
+    # The evidence is bound the moment it is captured, before the agent's first step.
+    contract = _task()
+    journal = InMemoryJournal()
+    with pytest.raises(Crash):
+        _runtime(workspaces, [_crash]).run(contract, journal)
+    [binding] = journal.checkpoints
+    assert binding.started is False and binding.input_evidence is not None
+    _source(workspaces).write_text(MODIFIED_PAYMENTS)
+    result = _runtime(workspaces, [*_writes(), _final()]).run(contract, journal)
+    assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
+    assert result.input_evidence == binding.input_evidence
+    assert all(cp.input_evidence == binding.input_evidence for cp in journal.checkpoints)
+
+
+def test_pause_and_resume_reuse_the_original_snapshot(workspaces):
+    contract = _task()
+    journal = InMemoryJournal()
+
+    def pause_requested(request):
+        journal.requested = Control.PAUSE
+        return plan("compute", "write")
+
+    paused = _runtime(workspaces, [pause_requested]).run(contract, journal)
+    assert paused.status is TaskStatus.PAUSED
+    assert paused.input_evidence is not None
+    _source(workspaces).write_text(MODIFIED_PAYMENTS)
+    journal.requested = Control.NONE
+    result = _runtime(
+        workspaces, [*_writes(summary=MODIFIED, report=MODIFIED_REPORT)[1:], _final()]
+    ).run(contract, journal)
+    assert result.status is TaskStatus.FAILED
+    assert "total_received is 17373.35" in _deficiencies(result)
+    assert result.input_evidence == paused.input_evidence
+
+
+def test_correction_cycles_reuse_the_original_snapshot(workspaces):
+    # The source changes during the task; the first candidate agrees with the changed
+    # data and is rejected; the corrected one is judged against the same snapshot.
+    contract = _task()
+    contract = contract.model_copy(
+        update={
+            "validation_policy": contract.validation_policy.model_copy(
+                update={"max_correction_cycles": 1}
+            )
+        }
+    )
+    script = [
+        _tamper(workspaces),
+        *_writes(summary=MODIFIED, report=MODIFIED_REPORT)[1:],
+        _final(),
+        *_writes()[1:],
+        _final(),
+    ]
+    result, *_ = _run(workspaces, script, contract=contract)
+    assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
+    first, second = result.validation_evidence
+    assert not first.passed and second.passed
+    assert first.input_snapshot_id == second.input_snapshot_id == result.input_evidence.snapshot_id
+    assert first.inputs == second.inputs
+
+
+@pytest.mark.parametrize("damage", ["delete", "tamper", "manifest", "everything", "forged"])
 def test_a_damaged_snapshot_fails_closed_on_the_next_attempt(workspaces, damage):
     contract = _task()
+    journal = InMemoryJournal()
     with pytest.raises(Crash):
-        _runtime(workspaces, [plan("compute", "write"), _crash]).run(contract)
+        _runtime(workspaces, [plan("compute", "write"), _crash]).run(contract, journal)
     directory = workspaces.inputs_dir(str(contract.task_id))
-    snap = next(p for p in directory.iterdir() if p.name != MANIFEST)
+    snap = directory / "files" / "recon" / "payments.csv"
     if damage == "delete":
         snap.unlink()
     elif damage == "tamper":
-        snap.chmod(0o600)
-        snap.write_text("forged\n")
-    else:
+        snap.write_text(MODIFIED_PAYMENTS)
+    elif damage == "manifest":
         (directory / MANIFEST).write_text("{not json")
-    result = _runtime(workspaces, [*_writes(), _final()]).run(contract)
+    elif damage == "everything":
+        # Never silently re-captured from the (now changed) live source.
+        shutil.rmtree(directory)
+        _source(workspaces).write_text(MODIFIED_PAYMENTS)
+    else:
+        # A whole, self-consistent replacement snapshot: not the evidence bound to the task.
+        shutil.rmtree(directory)
+        _source(workspaces).write_text(MODIFIED_PAYMENTS)
+        InputStore(workspaces).capture(
+            str(contract.task_id),
+            [InputRequest(workspace="recon", path=n) for n in ("invoices.csv", "payments.csv")],
+            (SharedMount("recon", workspaces.root / "shared" / "recon", "read"),),
+        )
+    sink = InMemoryEventSink()
+    result = _runtime(workspaces, [*_writes(), _final()], sink).run(contract, journal)
     assert result.status is TaskStatus.FAILED
     assert result.failure_report.reason == "input_unavailable"
+    assert "task.started" in sink.types() and "validation.passed" not in sink.types()
 
 
-def _store_request(store, wm, task, requests, shared=None):
-    return store.snapshot(
-        task, requests, shared or (SharedMount("recon", wm.root / "shared" / "recon", "read"),)
+def test_a_task_that_progressed_without_input_evidence_fails_closed(workspaces):
+    # For example a checkpoint written before input protection was configured.
+    contract = _task()
+    journal = InMemoryJournal()
+    with pytest.raises(Crash):
+        _runtime(workspaces, [plan("compute", "write"), _crash]).run(contract, journal)
+    journal.checkpoints = [
+        cp.model_copy(update={"input_evidence": None}) for cp in journal.checkpoints if cp.started
+    ]
+    result = _runtime(workspaces, [*_writes(), _final()]).run(contract, journal)
+    assert result.failure_report.reason == "input_unavailable"
+    assert "new task" in result.failure_report.detail
+
+
+def test_snapshots_are_reverified_before_every_validation(workspaces):
+    def tamper_snapshot(request):
+        snap = next(workspaces.root.glob("inputs/*/files/recon/payments.csv"))
+        snap.write_text(MODIFIED_PAYMENTS)
+        return plan("compute", "write")
+
+    result, *_ = _run(
+        workspaces,
+        [tamper_snapshot, *_writes(summary=MODIFIED, report=MODIFIED_REPORT)[1:], _final()],
+        contract=_task(),
     )
+    assert result.status is TaskStatus.FAILED
+    assert result.failure_report.reason == "validation_unavailable"
+    assert "does not match its hash" in result.failure_report.detail
 
 
-def test_snapshots_are_bound_to_the_task_and_never_recaptured(workspaces):
+def _mount(wm, workspace="recon", mode="read"):
+    return SharedMount(workspace, wm.root / "shared" / workspace, mode)
+
+
+T1, T2, T3, T4, T5 = (str(uuid.uuid4()) for _ in range(5))
+PAY = InputRequest(workspace="recon", path="payments.csv")
+INV = InputRequest(workspace="recon", path="invoices.csv")
+
+
+def test_snapshots_are_bound_to_the_task_and_verified_against_the_binding(workspaces):
     store = InputStore(workspaces)
-    reqs = [InputRequest(workspace="recon", path="payments.csv")]
-    first = _store_request(store, workspaces, "task-1", reqs)
+    first = store.capture(T1, [PAY], (_mount(workspaces),))
+    manifest = (workspaces.inputs_dir(T1) / MANIFEST).read_bytes()
+    assert hashlib.sha256(manifest).hexdigest() == first.manifest_sha256
+    assert b"PAY-5013" not in manifest  # the manifest holds hashes, not content
     _source(workspaces).write_text(MODIFIED_PAYMENTS)
-    again = _store_request(store, workspaces, "task-1", reqs)
-    assert again == first and first[0].sha256 == _original_sha()
-    # A later attempt cannot add, drop or change inputs.
+    assert store.verify(T1, first, [PAY]) == first
+    assert first.files[0].sha256 == _original_sha()
+    # A later attempt cannot add, drop or change inputs, or borrow another task's.
     with pytest.raises(InputUnavailable, match="different inputs"):
-        _store_request(
-            store,
-            workspaces,
-            "task-1",
-            [*reqs, InputRequest(workspace="recon", path="invoices.csv")],
-        )
+        store.verify(T1, first, [PAY, INV])
+    with pytest.raises(InputUnavailable, match="different task"):
+        store.verify(T2, first, [PAY])
     # Another task sharing the workspace gets its own snapshot of the data as it is now.
-    other = _store_request(store, workspaces, "task-2", reqs)
-    assert other[0].sha256 == hashlib.sha256(MODIFIED_PAYMENTS.encode()).hexdigest()
-    assert (workspaces.inputs_dir("task-1") / first[0].file).read_text() == ORIGINAL_PAYMENTS
+    other = store.capture(T2, [PAY], (_mount(workspaces),))
+    assert other.files[0].sha256 == hashlib.sha256(MODIFIED_PAYMENTS.encode()).hexdigest()
+    assert other.snapshot_id != first.snapshot_id
+    snap = workspaces.inputs_dir(T1) / "files" / "recon" / "payments.csv"
+    assert snap.read_text() == ORIGINAL_PAYMENTS
 
 
-def test_an_interrupted_capture_is_taken_again(workspaces):
-    # A capture that died before its manifest was written: the agent never ran.
+def test_an_interrupted_capture_leaves_nothing_that_could_be_taken_for_evidence(workspaces):
     store = InputStore(workspaces)
-    partial = workspaces.root / "inputs" / "task-1"
-    partial.mkdir()
-    (partial / "leftover").write_text("junk")
-    records = _store_request(
-        store, workspaces, "task-1", [InputRequest(workspace="recon", path="payments.csv")]
-    )
-    assert records[0].sha256 == _original_sha()
-    assert not (partial / "leftover").exists()
+    # A capture that fails part-way (the second input is missing) publishes nothing.
+    (workspaces.root / "shared" / "recon" / "invoices.csv").unlink()
+    with pytest.raises(InputUnavailable, match="does not exist"):
+        store.capture(T1, [PAY, INV], (_mount(workspaces),))
+    assert sorted(p.name for p in (workspaces.root / "inputs").iterdir()) == []
+    # Leftovers of a capture that died (a staging directory, an unbound snapshot)
+    # are discarded; the task had no evidence bound to it, so the agent never ran.
+    (workspaces.root / "inputs" / f".staging-{T1}-dead").mkdir()
+    (workspaces.root / "inputs" / T1).mkdir()
+    (workspaces.root / "inputs" / T1 / "leftover").write_text("junk")
+    evidence = store.capture(T1, [PAY], (_mount(workspaces),))
+    assert evidence.files[0].sha256 == _original_sha()
+    assert sorted(p.name for p in (workspaces.root / "inputs").iterdir()) == [T1]
+    assert not (workspaces.root / "inputs" / T1 / "leftover").exists()
 
 
 def test_a_symlinked_snapshot_directory_is_refused(workspaces, tmp_path):
-    (workspaces.root / "inputs" / "task-1").symlink_to(tmp_path)
+    (workspaces.root / "inputs" / T1).symlink_to(tmp_path)
     with pytest.raises(InputUnavailable, match="symbolic link"):
-        _store_request(
-            InputStore(workspaces),
-            workspaces,
-            "task-1",
-            [InputRequest(workspace="recon", path="payments.csv")],
+        InputStore(workspaces).capture(T1, [PAY], (_mount(workspaces),))
+
+
+def test_a_source_changing_during_capture_is_retried_then_refused(workspaces, monkeypatch):
+    import crowsnest_runtime.execution.inputs as inputs_mod
+
+    real = inputs_mod.read_output_file
+    changes = {"left": 1}
+
+    def racing(*args, **kw):
+        captured = real(*args, **kw)
+        if changes["left"]:
+            changes["left"] -= 1
+            with open(_source(workspaces), "a") as fh:
+                fh.write("PAY-9000,INV-1001,2026-10-31,1.00\n")
+        return captured
+
+    monkeypatch.setattr(inputs_mod, "read_output_file", racing)
+    # Changed once: retried, and the data as it settled is captured whole.
+    evidence = InputStore(workspaces).capture(T1, [PAY], (_mount(workspaces),))
+    assert evidence.files[0].sha256 == hashlib.sha256(_source(workspaces).read_bytes()).hexdigest()
+    # Changing on every read: refused.
+    changes["left"] = 100
+    with pytest.raises(InputUnavailable, match="kept changing"):
+        InputStore(workspaces).capture(T2, [PAY], (_mount(workspaces),))
+
+
+def test_snapshot_limits_are_enforced(workspaces):
+    from crowsnest_runtime.core.ports import InputLimits
+
+    mounts = (_mount(workspaces),)
+    size = _source(workspaces).stat().st_size
+    with pytest.raises(InputUnavailable, match="limit of 1 files"):
+        InputStore(workspaces, InputLimits(max_files=1)).capture(T3, [PAY, INV], mounts)
+    with pytest.raises(InputUnavailable, match="larger than"):
+        InputStore(workspaces, InputLimits(max_file_bytes=size - 1)).capture(T4, [PAY], mounts)
+    total = size + (workspaces.root / "shared" / "recon" / "invoices.csv").stat().st_size
+    with pytest.raises(InputUnavailable, match=f"limit of {total - 1} bytes"):
+        InputStore(workspaces, InputLimits(max_total_bytes=total - 1)).capture(
+            T5, [PAY, INV], mounts
         )
+    assert not any(
+        p.name.startswith((T3, T4, T5, ".staging")) for p in (workspaces.root / "inputs").iterdir()
+    )
+    # The runtime limits apply to tasks too.
+    result = _runtime(workspaces, [plan()], limits=InputLimits(max_total_bytes=10)).run(_task())
+    assert result.failure_report.reason == "input_unavailable"
+    assert "limit of 10 bytes" in result.failure_report.detail
+
+
+def test_a_special_file_is_not_an_input(workspaces):
+    src = _source(workspaces)
+    src.unlink()
+    os.mkfifo(src)
+    with pytest.raises(InputUnavailable, match="not a regular file"):
+        InputStore(workspaces).capture(T1, [PAY], (_mount(workspaces),))
+
+
+def test_the_live_source_is_not_reachable_through_another_grant(workspaces):
+    (workspaces.root / "shared" / "alias").symlink_to(workspaces.root / "shared" / "recon")
+    result, _, backend = _run(
+        workspaces,
+        [plan()],
+        contract=_task(
+            [{"workspace_id": "recon", "mode": "read"}, {"workspace_id": "alias", "mode": "read"}]
+        ),
+    )
+    assert result.failure_report.reason == "input_unavailable"
+    assert "also reachable through 'alias'" in result.failure_report.detail
+    assert backend.started == []
 
 
 def test_concurrent_tasks_sharing_inputs_are_each_judged_on_their_own_snapshot(workspaces):
@@ -629,15 +838,10 @@ def test_input_hashes_are_recorded_alongside_output_hashes(workspaces):
 def test_environment_without_snapshots_fails_closed(workspaces):
     class NoSnapshots(ContainerEnvironmentProvider):
         def provision(self, request):
-            env = super().provision(request)
-
-            class Wrapped:
-                def __getattr__(self, name):
-                    if name == "snapshot_inputs":
-                        raise AttributeError(name)
-                    return getattr(env, name)
-
-            return Wrapped()
+            # An environment that ignores the inputs it was asked to protect.
+            env = super().provision(request.model_copy(update={"inputs": ()}))
+            env.input_evidence = None
+            return env
 
     reg = InMemoryRegistry()
     activate(reg, make_definition(name=AGENT))
@@ -652,6 +856,188 @@ def test_environment_without_snapshots_fails_closed(workspaces):
     )
     result = rt.run(_task())
     assert result.failure_report.reason == "input_unavailable"
+
+
+# --- governance, binding and audit --------------------------------------------------------
+
+
+def test_directors_cannot_switch_input_protection_off(workspaces):
+    # An undeclared switch, and leaving the input out, are both refused at admission.
+    for params in ({**DATA, "protect": False}, {"invoices": DATA["invoices"]}):
+        contract = _contract(validation_policy={"checks": [{"id": CHECK, "params": params}]})
+        result, sink, backend = _run(workspaces, [plan()], contract=contract)
+        assert result.failure_report.reason == "invalid_check_params"
+        assert backend.started == []
+
+
+def test_a_risk_class_downgrade_keeps_input_protection(workspaces):
+    # The agent rule requires the check whatever risk class the director picks.
+    contract = _task(
+        [{"workspace_id": "recon", "mode": "write"}], risk_policy={"risk_class": "low"}
+    )
+    result, _, backend = _run(
+        workspaces, [plan()], contract=contract, policy=_policy(checks=(CHECK,))
+    )
+    assert result.failure_report.reason == "protected_input_conflict"
+    assert backend.started == []
+
+
+def _probe_check(tmp_path, body: str, name="probe"):
+    from crowsnest_runtime.validation.checks import directory_digest
+
+    code = tmp_path / name
+    code.mkdir()
+    (code / "check.py").write_text("import hashlib, json, sys\nreq = json.load(sys.stdin)\n" + body)
+    return code, directory_digest(code)
+
+
+def _input_registry(*entries):
+    from crowsnest_runtime.validation.checks import CheckRegistry, CheckSpec
+
+    reg = CheckRegistry()
+    for check_id, (code, digest), params in entries:
+        reg.add(
+            CheckSpec(
+                id=check_id,
+                version=1,
+                digest=digest,
+                code_dir=code,
+                command=("python3", "/check/check.py"),
+                params=params,
+            )
+        )
+    return reg
+
+
+CONFIRM = (
+    "checked = [{'input': n, 'sha256': hashlib.sha256(open(e['file'], 'rb').read()).hexdigest()}"
+    " for n, e in req['inputs'].items()]\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("print(json.dumps({'passed': True, 'findings': []}))\n", "without confirming"),
+        (
+            "print(json.dumps({'passed': True, 'findings': [], 'checked': "
+            "[{'input': 'payments', 'sha256': '0' * 64}]}))\n",
+            "different 'payments'",
+        ),
+    ],
+)
+def test_a_verdict_not_bound_to_the_input_evidence_counts_for_nothing(
+    workspaces, tmp_path, body, message
+):
+    rules = {"payments": ParamRule(required=True, input=InputRule())}
+    reg = _input_registry((CHECK, _probe_check(tmp_path, body), rules))
+    contract = _contract(
+        capability_scope={
+            "allowed_tools": ["output.write"],
+            "max_side_effect": "modify",
+            "shared_workspaces": [{"workspace_id": "recon", "mode": "read"}],
+        },
+        validation_policy={"checks": [{"id": CHECK, "params": {"payments": DATA["payments"]}}]},
+    )
+    result, *_ = _run(workspaces, [*_writes(), _final()], contract=contract, checks=reg)
+    assert result.failure_report.reason == "validation_unavailable"
+    assert message in result.failure_report.detail
+
+
+def test_several_checks_judge_the_same_input_evidence(workspaces, tmp_path):
+    body = CONFIRM + (
+        "ok = req['input_evidence']['manifest_sha256'] and not req['shared']\n"
+        "print(json.dumps({'passed': bool(ok), 'findings': [], 'checked': checked}))\n"
+    )
+    rules = {"payments": ParamRule(required=True, input=InputRule())}
+    reg = _input_registry(
+        ("probe.one", _probe_check(tmp_path, body, "one"), rules),
+        ("probe.two", _probe_check(tmp_path, body, "two"), rules),
+    )
+    contract = _contract(
+        capability_scope={
+            "allowed_tools": ["output.write"],
+            "max_side_effect": "modify",
+            "shared_workspaces": [{"workspace_id": "recon", "mode": "read"}],
+        },
+        risk_policy={"risk_class": "low"},
+        validation_policy={
+            "checks": [
+                {"id": "probe.one", "params": {"payments": DATA["payments"]}},
+                {"id": "probe.two", "params": {"payments": DATA["payments"]}},
+            ]
+        },
+    )
+    result, _, backend = _run(workspaces, [*_writes(), _final()], contract=contract, checks=reg)
+    assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
+    seen = [json.loads(r["stdin"])["input_evidence"] for r in backend.check_runs]
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert seen[0]["snapshot_id"] == str(result.input_evidence.snapshot_id)
+
+
+def test_protected_inputs_work_for_non_financial_agents(workspaces, tmp_path):
+    # A generic specialist: the glossary its document must use is an authoritative input.
+    docs = workspaces.root / "shared" / "docs"
+    docs.mkdir()
+    (docs / "glossary.txt").write_text("ledger\nbalance\n")
+    body = CONFIRM + (
+        "terms = open(req['inputs']['glossary']['file']).read().split()\n"
+        "text = json.dumps(req['deliverables'])\n"
+        "missing = [t for t in terms if t not in text]\n"
+        "print(json.dumps({'passed': not missing, 'findings': missing, 'checked': checked}))\n"
+    )
+    rules = {"glossary": ParamRule(fixed="docs/glossary.txt", input=InputRule(max_bytes=1000))}
+    reg = _input_registry(("docs.glossary", _probe_check(tmp_path, body), rules))
+
+    def contract():
+        return _contract(
+            deliverables=[{"name": "summary", "kind": "value"}],
+            capability_scope={
+                "allowed_tools": ["output.write"],
+                "max_side_effect": "modify",
+                "shared_workspaces": [{"workspace_id": "docs", "mode": "read"}],
+            },
+            risk_policy={"risk_class": "low"},
+            validation_policy={"max_correction_cycles": 0, "checks": [{"id": "docs.glossary"}]},
+        )
+
+    def rewrite_glossary(request):
+        (docs / "glossary.txt").write_text("ledger\n")
+        return final(summary="the ledger only")
+
+    ok, *_ = _run(
+        workspaces, [plan(), final(summary="ledger and balance")], contract=contract(), checks=reg
+    )
+    assert ok.status is TaskStatus.COMPLETED, _deficiencies(ok)
+    bad, *_ = _run(workspaces, [plan(), rewrite_glossary], contract=contract(), checks=reg)
+    assert bad.status is TaskStatus.FAILED and "balance" in _deficiencies(bad)
+
+
+def test_input_evidence_is_in_the_result_checkpoints_and_completion_event(workspaces):
+    journal = InMemoryJournal()
+    sink = InMemoryEventSink()
+    contract = _task()
+    result = _runtime(workspaces, [*_writes(), _final()], sink).run(contract, journal)
+    assert result.status is TaskStatus.COMPLETED, _deficiencies(result)
+    evidence = result.input_evidence
+    assert evidence.task_id == contract.task_id
+    assert {(f.workspace, f.path, f.bytes) for f in evidence.files} == {
+        ("recon", "invoices.csv", (EXAMPLE / "data" / "invoices.csv").stat().st_size),
+        ("recon", "payments.csv", len(ORIGINAL_PAYMENTS.encode())),
+    }
+    assert all(cp.input_evidence == evidence for cp in journal.checkpoints)
+    [record] = result.validation_evidence
+    assert record.input_manifest_sha256 == evidence.manifest_sha256
+    completed = sink.of_type("task.completed")[0].payload["input_evidence"]
+    assert completed["manifest_sha256"] == evidence.manifest_sha256
+    assert completed["snapshot_id"] == str(evidence.snapshot_id)
+    passed = sink.of_type("validation.passed")[0].payload["evidence"]
+    assert passed["input_manifest_sha256"] == evidence.manifest_sha256
+    # No source content in any event, and no host paths in the input evidence.
+    dumped = json.dumps([e.payload for e in sink.events], default=str)
+    assert "PAY-5013" not in dumped and "INV-1003," not in dumped
+    for kind in ("inputs.captured", "validation.passed", "task.completed"):
+        assert str(workspaces.root) not in json.dumps(sink.of_type(kind)[0].payload, default=str)
 
 
 # --- configuration, retention ------------------------------------------------------------
@@ -669,6 +1055,7 @@ def test_shipped_example_declares_its_inputs():
         ("{type: integer, input: {}}", "only a string parameter can name an input"),
         ("{input: {}, deliverable: {}}", "deliverable or an input, not both"),
         ("{input: {max_bytes: 0}}", "max_bytes"),
+        ("{input: {}}", "must be required, fixed or defaulted"),
     ],
 )
 def test_input_rules_in_configuration_are_checked(tmp_path, rule, message):
@@ -727,10 +1114,13 @@ def test_prune_removes_snapshots_of_finished_tasks_only(tmp_path, capsys):
         d = tmp_path / "ws" / "inputs" / str(t.task_id)
         d.mkdir(parents=True)
         (d / MANIFEST).write_text("{}")
+        (tmp_path / "ws" / "inputs" / f".staging-{t.task_id}-dead").mkdir()
     cfg = ["-c", str(tmp_path / "runtime.yaml")]
     assert main(["prune", *cfg]) == 0
-    assert "1 input snapshot dir(s)" in capsys.readouterr().out
+    assert "2 input snapshot dir(s)" in capsys.readouterr().out
     assert main(["prune", "--apply", *cfg]) == 0
     assert not (tmp_path / "ws" / "inputs" / str(done.task_id)).exists()
     assert (tmp_path / "ws" / "inputs" / str(waiting.task_id)).exists()
+    assert not (tmp_path / "ws" / "inputs" / f".staging-{done.task_id}-dead").exists()
+    assert (tmp_path / "ws" / "inputs" / f".staging-{waiting.task_id}-dead").exists()
     assert os.path.isdir(tmp_path / "ws" / "inputs")

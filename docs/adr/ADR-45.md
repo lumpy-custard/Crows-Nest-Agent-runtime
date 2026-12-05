@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-05
 
-**Status:** Proposed; Phase 4.3. Remediates the Phase 4.2 acceptance finding P4.2-01 (work packages VAL-15 to VAL-19). Extends ADR-43 and ADR-44. Extended by ADR-46 (validation source integrity).
+**Status:** Proposed; Phase 4.3. Remediates the Phase 4.2 acceptance finding P4.2-01 (work packages VAL-15 to VAL-19). Extends ADR-43 and ADR-44. Extended by ADR-46 (authoritative source integrity).
 
 ## Context
 **P4.2-01 (High).** A required check ran and passed without examining the financial report. The shipped reference check let a task choose its `report` parameter, and the parameter was optional. A task that omitted it got only the summary checked, so a correct summary with a wrong-sign report completed with `validation.passed`.

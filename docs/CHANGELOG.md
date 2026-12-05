@@ -23,15 +23,23 @@
 - **Reference check: report figures are bound and signed (P4.1-01).** Each total is checked wherever it is stated with its label. Table amounts are read by column header for their own invoice. Signs, accounting negatives and shortfall/surplus words are enforced.
 - **Reference check: exact cents, no tolerance (P4.1-02).** It no longer accepts a `tolerance` parameter, and it refuses any parameter it does not know, failing closed. Re-pinned.
 - A policy-required check whose required parameters are missing is refused at admission (`invalid_check_params`) instead of failing validation afterwards.
-### Added (Phase 4.4, ADR-46: validation source integrity)
-- **Authoritative inputs.** A check parameter can be declared `input: {max_bytes}`, with the value `<workspace>/<path>`. At admission its workspace must be granted read-only; a write grant, or no grant, rejects the task with `protected_input_conflict`.
-- **Input snapshots.** Before the agent's first step, the runtime copies each input (no links, regular files, size-limited) to `inputs/<task_id>/` under the workspace root. That directory is never mounted into an agent worker, and a manifest records the SHA-256 hashes. Later attempts re-verify and reuse the snapshot and never capture again. An aliased writable workspace, an unsafe source, damage to the snapshot or an environment without snapshot support fails the task with `input_unavailable`.
-- **Checks judge the snapshot.** A check with inputs sees `/inputs` and not `/shared`. Its protocol input carries `inputs: {param: {ref, file, sha256}}`.
-- **Audit.** An `inputs.captured` event is emitted before the agent runs. Input records sit beside the artifact manifest in every validation record and validation event.
-- **Retention.** `prune` removes input snapshots of finished tasks under `outputs_days`.
-- **Regression tests.** `tests/test_source_integrity.py` includes the corrected mutation fixture. Two real-container tests are in `tests/test_docker_integration.py`.
+### Added (Phase 4.4, ADR-46: authoritative source integrity)
+- **Authoritative inputs.** A check parameter can be declared `input: {max_bytes}`, with the value `<workspace>/<path>`; it must be required, fixed or defaulted. At admission its workspace must be granted read-only; a write grant, or no grant, rejects the task with `protected_input_conflict`.
+- **Input evidence.** Captured while provisioning, before the agent's worker starts:
+  - read without following links; regular files only;
+  - unchanged during the read, or retried, then refused;
+  - copied, never linked, and published atomically to `inputs/<task_id>/` with a canonical manifest.
+
+  Limits are configured in `execution.input_evidence` (`max_file_bytes`, `max_total_bytes`, `max_files`). The following fail the task with `input_unavailable` before the agent runs: another grant reaching the source, an unsafe or oversized source, or an environment without input support.
+- **One snapshot for agent and checks.** The agent sees the snapshot read-only at `/inputs` and in place of the live workspace at `/shared/<workspace>`. Checks with inputs see `/inputs` and no `/shared`. Snapshots are re-verified before every validation.
+- **Durable binding.** The evidence is written into the task's checkpoints the moment it is captured. Correction cycles, pause and resume, crash and lease recovery re-verify it and never capture again. A missing, altered or substituted snapshot fails closed.
+- **Verdicts bound to the evidence.** The check protocol carries `input_evidence {snapshot_id, manifest_sha256}`. A pass counts only if `checked` confirms every input with its hash.
+- **Provenance.** `Result.input_evidence` holds the snapshot id, manifest hash, capture time, and each file's workspace, path, hash and size. It is also recorded in checkpoints, in validation records (`input_snapshot_id`, `input_manifest_sha256`), in the `inputs.captured` / `inputs.verified` events and in the `task.completed` payload.
+- **Retention.** `prune` removes the snapshots and abandoned staging directories of finished tasks under `outputs_days`.
+- **Regression tests.** `tests/test_source_integrity.py` covers the VAL-26 matrix, including the corrected mutation fixture. Real-container tests in `tests/test_docker_integration.py` cover the agent's overwrite, append, delete and rename attempts, and an external source change after capture.
 ### Changed (Phase 4.4)
-- **Reference check.** It reads `invoices` and `payments` only from hash-verified snapshots, never from `/shared`. The shipped configuration declares both as inputs (10 MB each). Re-pinned.
+- **Reference check.** It reads `invoices` and `payments` only from hash-verified snapshots and reports them in `checked`. The shipped configuration declares both as inputs (10 MB each). Re-pinned.
+- **Protected workspaces.** An agent sees only the declared inputs of a protected workspace, not its other files.
 
 ### Added (Phase 4.3, ADR-45: mandatory validation coverage)
 - **Deliverable-bound check parameters.** A parameter rule can declare `deliverable: {kinds, media_types}`. At admission, the deliverable it names must be declared, required and of an accepted kind. Otherwise the task is rejected with `insufficient_validation_coverage`, so mandatory deliverables cannot be removed, made optional or downgraded to unverified values.
@@ -44,7 +52,7 @@
 ### Fixed
 - **`status --json` exit code (P6-01).** It exited 0 when attention was needed (expired leases, uncertain actions or publish failures). Both output formats now return the same exit code: 1 when attention is needed.
 ### Schema
-- No database migrations. Result, checkpoint and evaluation report models gain optional fields.
+- No database migrations. Result, checkpoint, validation record and evaluation report models gain optional fields. The `task.completed` payload gains an optional `input_evidence`.
 
 ## [0.7.0] — 2026-12-03 — Phase 6: pilot hardening
 ### Added
