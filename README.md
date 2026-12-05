@@ -66,7 +66,7 @@ crowsnest-runtime show <task-id> --events
 If a worker dies, its lease lapses and the next `work` resumes the task from its last checkpoint without repeating recorded actions.
 
 ### Operating it
-Production is installed by `ansible-infra-Crows-Nest` from a pinned release. The release supplies `deploy/compose.yaml`, the runtime container, and the Stage A configuration `deploy/production/runtime.yaml` (installed, not activated). Workers run on a dedicated rootless Docker daemon (ADR-47; RUNBOOK section 0).
+Production is installed by `ansible-infra-Crows-Nest` from a pinned release. The release supplies `deploy/compose.yaml`, the runtime container, and the Stage A configuration `deploy/production/runtime.yaml` (installed, not activated). Workers run on a dedicated rootless Docker daemon, which the runtime verifies before every worker and binds by its engine id (ADR-47; RUNBOOK section 0). Approved hardening exceptions are listed in [SECURITY-REGISTER.md](docs/SECURITY-REGISTER.md). No monitoring stack is installed. `/health`, `/ready` and `/metrics` (in the standard Prometheus text format) stay available for the future Crows Nest Monitoring Service.
 
 See [RUNBOOK.md](docs/RUNBOOK.md), [RELEASE.md](docs/RELEASE.md) and [SLO.md](docs/SLO.md) (ADR-42).
 ```bash

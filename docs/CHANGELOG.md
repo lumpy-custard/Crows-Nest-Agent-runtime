@@ -25,6 +25,10 @@
 
   `RUNTIME_INTAKE_BIND` and the `XDG_RUNTIME_DIR` socket path are gone. The image version now matches the package (0.8.0).
 - `DockerBackend.is_rootless()` treats an unreachable daemon as an error, never as a rootful daemon.
+### Security (DEP-PR-05 review)
+- **Daemon verification before every worker, bound to the daemon's identity.** The worker daemon is checked immediately before each agent and check worker is created, never once per process. The runtime binds to the first verified daemon's engine id (`DockerBackend.daemon_identity()`). A replaced daemon, a redirected socket or an unavailable daemon starts no worker. Regression tests cover these cases with a fake backend, the Docker CLI backend, and real daemons (`CROWSNEST_DOCKER_ALT_HOST`).
+- **Isolation tests.** New Docker tests check that the kernel applies CPU, memory and pids limits (cgroup files, CPU throttling, OOM kill), and that workers see no host paths or devices, cannot mount, and run with no new privileges and seccomp. They pass on both daemons.
+- **`docs/SECURITY-REGISTER.md`** records the approved exceptions: SEC-01 (`label=disable`), SEC-02 (container root on the rootless daemon) and SEC-03 (the residual window before `docker run`).
 
 ## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2–4.4: validation integrity
 ### Added

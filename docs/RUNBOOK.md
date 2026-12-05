@@ -25,7 +25,10 @@ In production, the infrastructure repository installs the runtime from a release
 
   Moving to Stage B or later is a new reviewed runtime release and manifest pin, never an edit on the host.
 - **Commands.** In the container: `docker compose -f deploy/compose.yaml exec runtime crowsnest-runtime <command> -c /srv/agent-runtime/config/runtime.yaml`.
-- **SELinux.** The container runs with `label=disable`, because a confined container cannot connect to the rootless socket. Its other restrictions remain (ADR-47).
+- **SELinux.** The container runs with `label=disable`, because a confined container cannot connect to the rootless socket. Its other restrictions remain (ADR-47; security register SEC-01). Never set SELinux to permissive on the host to work around anything.
+- **"the worker Docker daemon changed since it was verified".** The runtime is bound to the first daemon it verified (its engine id), and starts no worker on another. Find out why the socket answers for a different daemon: was the user's Docker data root recreated, or was the socket redirected? Once the daemon is known to be the right one, restart the runtime container to bind to it.
+- **"cannot reach the worker Docker daemon".** Check the user service with `systemctl --user -M agent-runtime@ status docker`. Work resumes by itself when the same daemon is back.
+- **Monitoring.** No Prometheus, Grafana or Alertmanager is installed: a Crows Nest Monitoring Service is being built separately. Until it exists, watch `/ready`, `crowsnest-runtime status` and the JSON logs. `/metrics` stays in the standard Prometheus text format for that service to scrape.
 
 ## 1. Install (single host, manual)
 1. **Create the user `agent-runtime`.** It owns these directories:

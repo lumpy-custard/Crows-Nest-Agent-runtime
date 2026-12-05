@@ -9,6 +9,7 @@ switched off by configuration; backends apply it unconditionally.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol, runtime_checkable
 
@@ -156,6 +157,16 @@ class WorkerHandle(_Spec):
 
 class BackendError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class DaemonIdentity:
+    """What the worker daemon says it is (ADR-47): its engine id and whether it
+    runs rootless. The id persists across daemon restarts, so a different id at
+    the same socket means a different daemon."""
+
+    daemon_id: str
+    rootless: bool
 
 
 @runtime_checkable

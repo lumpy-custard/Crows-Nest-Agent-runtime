@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-05
 
-**Status:** Proposed; deployment work package DEP-PR-05. Extends ADR-36 (isolated workers) and ADR-42 (pilot packaging). Follows the platform owner's deployment decisions of 2026-12-05.
+**Status:** Accepted 2026-12-05 by the platform owner; deployment work package DEP-PR-05. Extends ADR-36 (isolated workers) and ADR-42 (pilot packaging). The SELinux exception and container root in rootless workers are approved and recorded in the [security register](../SECURITY-REGISTER.md) (SEC-01, SEC-02) for review.
 
 ## Context
 The runtime is to be installed on the existing Crows Nest production host by `ansible-infra-Crows-Nest`, using its governed manifest, pinned releases, certification attestations and Vault conventions. The platform owner decided:
@@ -26,6 +26,9 @@ Testing against a real rootless daemon found three problems.
     - declared `rootless` but the daemon is rootful: refused, because workers would be root on the host;
     - declared `rootful` but the daemon is rootless: refused, because workers could not write their workspaces.
 - **Fail closed.** A daemon that cannot be reached, or whose answer cannot be parsed, is never taken for a rootful one.
+- **Checked before every worker, never cached.** The daemon is asked again immediately before each agent worker and each check worker is created, after reaping and input capture. An unavailable daemon starts nothing, even after earlier successful checks; when the same daemon comes back, work resumes.
+- **Bound to the verified daemon.** The first daemon verified as declared binds the runtime process, by its engine id (`docker info` `.ID`, which persists across daemon restarts). A different id later starts no worker until an operator has checked the daemon and restarted the runtime. That covers a replaced daemon, and a socket now redirected to another daemon. If the other daemon is rootful, or of the wrong mode, the mode check refuses it anyway. A daemon that does not report an id runs nothing.
+- **Residual window.** The time between the last check and `docker run` is a single CLI round trip on the same socket path. Closing it entirely would need the daemon to authenticate itself to the runtime, which Docker does not offer over a Unix socket. The socket lives in the `agent-runtime` user's private runtime directory (`/run/user/<uid>`, mode 0700), so only that user or root could swap it.
 - **Worker user.**
     - **Rootless daemon.** Workers run as container root (`0:0`), which the daemon maps to the runtime's own unprivileged host user. `execution.user` cannot be combined with `rootless`.
     - **Rootful daemon.** Workers run as a non-root user, as before.
@@ -46,7 +49,7 @@ Testing against a real rootless daemon found three problems.
     - **A targeted SELinux policy module.** It would grant `container_t` `connectto` on the user daemon, which is broader than this one container.
     - **Running the runtime on the host under systemd (ADR-42).** That would depart from the compose decision.
 
-  This exception needs the platform owner's approval.
+  Approved 2026-12-05 for the Agent Runtime container only (SEC-01). SELinux stays enforcing on the host, and every other container control stays.
 
 **3. Installation is separate from activation.** The Stage A configuration (`deploy/production/runtime.yaml`) grants nothing:
 - **No agents or endpoints:** no agent definitions, no model endpoint, no credentials.
@@ -65,5 +68,6 @@ Each later stage (B to E) is a new reviewed release of that configuration, never
     - the worker image built on that daemon.
 - **Wider test coverage.** The Docker suite now runs against either daemon (`DOCKER_HOST`) and passes on both.
 - **Acceptance scripts.** Harnesses that run `docker compose config` on `deploy/compose.yaml` must supply `RUNTIME_UID`, `RUNTIME_GID` and `RUNTIME_DOCKER_SOCKET`. The variables `RUNTIME_INTAKE_BIND` and `XDG_RUNTIME_DIR` are gone.
-- **Lost SELinux confinement.** The runtime container is not SELinux-confined (see Decision 2).
+- **Lost SELinux confinement.** The runtime container is not SELinux-confined (see Decision 2; SEC-01).
+- **Monitoring.** The platform owner withdrew the Prometheus, Grafana and Alertmanager decision on 2026-12-05: a custom Crows Nest Monitoring Service is being built in a separate workstream. This deployment installs no monitoring stack. The runtime keeps its standard endpoints, which that service can consume like any other: `/health`, `/ready`, and `/metrics` in the Prometheus text exposition format. It also keeps `crowsnest-runtime status --json` and its JSON logs.
 - **Still unverified on the host.** SELinux behaviour on the production host (Rocky Linux 9) has not been checked. The topology was verified on an SELinux-enforcing Fedora host.

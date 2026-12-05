@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+from collections.abc import Callable
 from typing import Any
 
 from ..core.contracts import InputEvidence
@@ -48,8 +50,10 @@ class ContainerEnvironment:
         spec: WorkerSpec,
         input_evidence: InputEvidence | None = None,
         input_store: InputStore | None = None,
+        verify_daemon: Callable[[], None] | None = None,
     ) -> None:
         self._backend = backend
+        self._verify_daemon = verify_daemon or (lambda: None)
         self._workspaces = workspaces
         self._handle = handle
         self._workspace = workspace
@@ -142,6 +146,8 @@ class ContainerEnvironment:
         except ValueError as exc:
             raise CheckUnavailable(f"check {run.check_id} cannot be isolated: {exc}") from None
         try:
+            # Checks are workers too: the daemon is verified again right before.
+            self._verify_daemon()
             handle = self._backend.start(spec)
         except BackendError as exc:
             raise CheckUnavailable(f"check {run.check_id} could not start: {exc}") from None
@@ -195,7 +201,10 @@ class ContainerEnvironmentProvider:
             raise ValueError("a worker user cannot be configured with a rootless daemon")
         self._backend = backend
         self._daemon = daemon
-        self._daemon_verified = False
+        # The engine id of the first daemon verified as declared. Every later
+        # worker must start on that same daemon (ADR-47).
+        self._daemon_id: str | None = None
+        self._daemon_lock = threading.Lock()
         self._workspaces = workspaces
         self._image = image
         self._limits = limits or ResourceLimits()
@@ -205,29 +214,41 @@ class ContainerEnvironmentProvider:
         self._input_store = InputStore(workspaces, input_limits)
 
     def verify_daemon(self) -> None:
-        """Check the daemon is what the operator declared (ADR-47), once.
+        """Check the daemon is the one the operator declared (ADR-47).
 
-        Declared rootless but not: workers would run as real root on the host.
-        Declared rootful but rootless: workers could not write their workspaces.
-        Either way nothing runs. A backend that cannot tell is trusted only when
-        the declaration is rootful (the existing, conservative worker user).
+        Called immediately before every worker and check is started, never
+        cached. Declared rootless but not: workers would run as real root on the
+        host. Declared rootful but rootless: workers could not write their
+        workspaces. A daemon that cannot be reached or that does not identify
+        itself runs nothing. The first daemon verified binds this runtime: a
+        different engine id later (a replaced daemon, or a socket now leading to
+        another daemon) runs nothing until an operator restarts the runtime.
+
+        A backend that cannot describe its daemon is trusted only when the
+        declaration is rootful (the existing, conservative non-root worker user).
         """
-        if self._daemon_verified:
-            return
-        probe = getattr(self._backend, "is_rootless", None)
-        if probe is None:
+        identify = getattr(self._backend, "daemon_identity", None)
+        if identify is None:
             if self._daemon == "rootless":
                 raise BackendError("cannot verify that the worker daemon is rootless")
-        else:
-            rootless = probe()
-            if self._daemon == "rootless" and not rootless:
+            return
+        identity = identify()
+        if self._daemon == "rootless" and not identity.rootless:
+            raise BackendError(
+                "execution.daemon is rootless, but the Docker daemon is not: "
+                "refusing to run workers as root on the host"
+            )
+        if self._daemon == "rootful" and identity.rootless:
+            raise BackendError("the Docker daemon is rootless: set execution.daemon: rootless")
+        with self._daemon_lock:
+            if self._daemon_id is None:
+                self._daemon_id = identity.daemon_id
+            elif identity.daemon_id != self._daemon_id:
                 raise BackendError(
-                    "execution.daemon is rootless, but the Docker daemon is not: "
-                    "refusing to run workers as root on the host"
+                    f"the worker Docker daemon changed since it was verified "
+                    f"({self._daemon_id} -> {identity.daemon_id}): refusing to start "
+                    "workers; check the daemon, then restart the runtime"
                 )
-            if self._daemon == "rootful" and rootless:
-                raise BackendError("the Docker daemon is rootless: set execution.daemon: rootless")
-        self._daemon_verified = True
 
     def _worker_user(self) -> str:
         if self._daemon == "rootless":
@@ -235,6 +256,8 @@ class ContainerEnvironmentProvider:
         return self._user or host_user()
 
     def provision(self, request: EnvironmentRequest) -> ContainerEnvironment:
+        # Before touching the daemon at all (reaping included), and again right
+        # before the worker is created.
         self.verify_daemon()
         # This attempt holds the task's lease, so any worker still labelled with
         # the task belongs to an attempt that died or lost its lease (ADR-38).
@@ -297,8 +320,9 @@ class ContainerEnvironmentProvider:
             env={"HOME": "/tmp"},
         )
         try:
+            self.verify_daemon()
             handle = self._backend.start(spec)
-        except Exception:
+        except BaseException:
             self._workspaces.release(ws)
             raise
         terminal = TerminalTool(
@@ -314,4 +338,5 @@ class ContainerEnvironmentProvider:
             spec,
             input_evidence=evidence,
             input_store=self._input_store,
+            verify_daemon=self.verify_daemon,
         )
