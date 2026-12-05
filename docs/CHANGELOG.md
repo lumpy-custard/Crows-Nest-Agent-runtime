@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.8.1] — Unreleased — Production deployment (DEP-PR-05, ADR-47)
+### Fixed
+- **Workers on a rootless Docker daemon could not write their workspaces.** They ran as the runtime's uid, which a rootless daemon maps to a subordinate uid. ADR-42's supported pilot daemon had never been tested; 7 of 15 Docker tests failed on it.
+### Added
+- **`execution.daemon: rootful | rootless`.**
+    - The runtime verifies the declared daemon with `docker info` before the first worker, and refuses to run if it differs.
+    - On a rootless daemon, workers run as container root, which is the runtime's own unprivileged host user. All other hardening is unchanged.
+    - `WorkerSpec` refuses root except on a verified rootless daemon.
+- **`integration.intake.accept_tasks`.** Set it to `false` to install without activating: every new task is refused before queueing, while health, readiness and metrics stay up. `validate` reports it as a note.
+- **`deploy/production/runtime.yaml`:** the Stage A production configuration. It has no agents, models, credentials, Backbone publisher or capabilities, the policy ceiling is `read`, and the intake is closed.
+- **Tests.**
+    - `tests/test_deployment.py` checks the Stage A configuration and the compose file.
+    - New unit tests cover daemon verification.
+    - The Docker suite runs on either daemon, with new tests for worker file ownership and a misdeclared daemon.
+### Changed
+- **`deploy/compose.yaml` is now the production compose file** for `ansible-infra-Crows-Nest`:
+    - it builds from the checkout;
+    - it mounts only the runtime user's rootless socket (`RUNTIME_DOCKER_SOCKET`);
+    - it keeps state at `/var/lib/crowsnest/services/agent-runtime/var`, the same path inside and out;
+    - its configuration comes from the release, read-only;
+    - it publishes no ports and joins no shared network;
+    - it runs with `label=disable` (ADR-47).
+
+  `RUNTIME_INTAKE_BIND` and the `XDG_RUNTIME_DIR` socket path are gone. The image version now matches the package (0.8.0).
+- `DockerBackend.is_rootless()` treats an unreachable daemon as an error, never as a rootful daemon.
+
 ## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2–4.4: validation integrity
 ### Added
 - **File deliverables.** `kind: artifact` (with `media_type`) and `kind: structured`. The runtime reads the file itself, rejects links, paths outside `/out`, non-regular, empty, oversized, non-UTF-8 and invalid JSON/CSV files, applies the schema to the content, and keeps an integrity-hashed copy. `Result.artifacts` is the manifest.

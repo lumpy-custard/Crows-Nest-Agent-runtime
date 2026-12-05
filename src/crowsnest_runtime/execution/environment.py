@@ -23,6 +23,11 @@ from .spec import BackendError, ExecutionBackend, Mount, ResourceLimits, WorkerH
 from .terminal import TerminalTool
 from .workspace import TaskWorkspace, WorkspaceManager
 
+#: Worker user on a rootless daemon. The daemon maps container root to the
+#: runtime's own unprivileged host user, so workers can write the workspaces the
+#: runtime created; they keep every other hardening flag (ADR-47).
+ROOTLESS_WORKER_USER = "0:0"
+
 
 def host_user() -> str:
     """Run workers as the invoking non-root user so bind mounts are writable."""
@@ -129,6 +134,7 @@ class ContainerEnvironment:
                 mounts=tuple(mounts),
                 workdir="/tmp",
                 user=self._spec.user,
+                rootless=self._spec.rootless,
                 limits=self._spec.limits,
                 labels={**self._spec.labels, "io.crowsnest.runtime.role": "check"},
                 env={"HOME": "/tmp"},
@@ -181,8 +187,15 @@ class ContainerEnvironmentProvider:
         command_timeout_s: int = 60,
         max_output: int = 20_000,
         input_limits: InputLimits | None = None,
+        daemon: str = "rootful",
     ) -> None:
+        if daemon not in ("rootful", "rootless"):
+            raise ValueError(f"unknown daemon mode {daemon!r}")
+        if daemon == "rootless" and user is not None:
+            raise ValueError("a worker user cannot be configured with a rootless daemon")
         self._backend = backend
+        self._daemon = daemon
+        self._daemon_verified = False
         self._workspaces = workspaces
         self._image = image
         self._limits = limits or ResourceLimits()
@@ -191,7 +204,38 @@ class ContainerEnvironmentProvider:
         self._max_output = max_output
         self._input_store = InputStore(workspaces, input_limits)
 
+    def verify_daemon(self) -> None:
+        """Check the daemon is what the operator declared (ADR-47), once.
+
+        Declared rootless but not: workers would run as real root on the host.
+        Declared rootful but rootless: workers could not write their workspaces.
+        Either way nothing runs. A backend that cannot tell is trusted only when
+        the declaration is rootful (the existing, conservative worker user).
+        """
+        if self._daemon_verified:
+            return
+        probe = getattr(self._backend, "is_rootless", None)
+        if probe is None:
+            if self._daemon == "rootless":
+                raise BackendError("cannot verify that the worker daemon is rootless")
+        else:
+            rootless = probe()
+            if self._daemon == "rootless" and not rootless:
+                raise BackendError(
+                    "execution.daemon is rootless, but the Docker daemon is not: "
+                    "refusing to run workers as root on the host"
+                )
+            if self._daemon == "rootful" and rootless:
+                raise BackendError("the Docker daemon is rootless: set execution.daemon: rootless")
+        self._daemon_verified = True
+
+    def _worker_user(self) -> str:
+        if self._daemon == "rootless":
+            return ROOTLESS_WORKER_USER
+        return self._user or host_user()
+
     def provision(self, request: EnvironmentRequest) -> ContainerEnvironment:
+        self.verify_daemon()
         # This attempt holds the task's lease, so any worker still labelled with
         # the task belongs to an attempt that died or lost its lease (ADR-38).
         reap = getattr(self._backend, "reap", None)
@@ -243,7 +287,8 @@ class ContainerEnvironmentProvider:
             name=f"cn-{request.attempt_id[:32]}".lower(),
             image=self._image,
             mounts=tuple(mounts),
-            user=self._user or host_user(),
+            user=self._worker_user(),
+            rootless=self._daemon == "rootless",
             limits=self._limits,
             labels={
                 "io.crowsnest.runtime.task_id": request.task_id,

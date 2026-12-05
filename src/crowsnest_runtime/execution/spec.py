@@ -96,7 +96,10 @@ class WorkerSpec(_Spec):
     image: str
     mounts: tuple[Mount, ...] = ()
     workdir: str = "/workspace"
-    user: str = Field(default="65532:65532", pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")
+    user: str = Field(default="65532:65532", pattern=r"^[0-9]+:[0-9]+$")
+    # Set only after the daemon was verified rootless (ADR-47): container root is
+    # then the runtime's unprivileged host user. Otherwise root is never allowed.
+    rootless: bool = False
     network: Literal["none"] = "none"
     limits: ResourceLimits = ResourceLimits()
     labels: dict[str, str] = Field(default_factory=dict)
@@ -119,6 +122,16 @@ class WorkerSpec(_Spec):
             if re.search(r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|CREDENTIAL|PRIVATE_KEY)", key):
                 raise ValueError(f"environment variable {key} looks like a credential")
         return v
+
+    @model_validator(mode="after")
+    def _never_host_root(self) -> WorkerSpec:
+        uid, gid = (int(x) for x in self.user.split(":"))
+        if self.rootless:
+            if (uid, gid) != (0, 0):
+                raise ValueError("workers on a rootless daemon run as 0:0")
+        elif uid == 0 or gid == 0:
+            raise ValueError("workers never run as root on a rootful daemon")
+        return self
 
     @model_validator(mode="after")
     def _distinct_targets(self) -> WorkerSpec:

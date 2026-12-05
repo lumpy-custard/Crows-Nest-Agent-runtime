@@ -7,6 +7,7 @@ shell). Hardening flags are applied unconditionally.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable, Sequence
 
@@ -133,6 +134,20 @@ class DockerBackend(ExecutionBackend):
         for worker_id in ids:
             self.destroy(WorkerHandle(worker_id=worker_id, name=worker_id))
         return ids
+
+    def is_rootless(self) -> bool:
+        """Whether the daemon runs rootless (ADR-47): container root is then the
+        runtime's own unprivileged host user, not root on the host."""
+        proc = self._call([self._docker, "info", "--format", "{{json .SecurityOptions}}"])
+        try:
+            options = json.loads(proc.stdout) if proc.returncode == 0 else None
+        except ValueError:
+            options = None
+        # An unreachable daemon prints "null" (and the CLI may still exit 0).
+        if not isinstance(options, list) or not options:
+            detail = (proc.stderr or proc.stdout).strip()[:500]
+            raise BackendError(f"cannot reach the worker Docker daemon: {detail}")
+        return any("name=rootless" in str(o) for o in options)
 
     def destroy(self, handle: WorkerHandle) -> None:
         proc = self._call([self._docker, "rm", "--force", "--volumes", handle.worker_id])

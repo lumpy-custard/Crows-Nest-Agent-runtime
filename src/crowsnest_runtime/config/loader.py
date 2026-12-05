@@ -341,12 +341,26 @@ class ExecutionConfig(_Strict):
     backend: Literal["none", "docker"] = "none"
     image: str = "crowsnest-runtime-worker:latest"
     workspace_root: str = "../var/workspaces"
-    # "uid:gid" for workers; default is the (non-root) user running the runtime.
+    # The worker daemon (ADR-47). rootless: the runtime's own rootless Docker
+    # daemon, verified at start; workers run as container root, which that daemon
+    # maps to the runtime's unprivileged host user. rootful: workers run as `user`.
+    daemon: Literal["rootful", "rootless"] = "rootful"
+    # "uid:gid" for workers on a rootful daemon; default is the (non-root) user
+    # running the runtime. Not allowed with a rootless daemon.
     user: str | None = Field(default=None, pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")
     command_timeout_seconds: int = Field(default=60, ge=1, le=3_600)
     max_output_chars: int = Field(default=20_000, ge=1_000, le=1_000_000)
     limits: ResourceLimits = ResourceLimits()
     input_evidence: InputEvidenceConfig = InputEvidenceConfig()
+
+    @model_validator(mode="after")
+    def _rootless_has_no_worker_user(self) -> ExecutionConfig:
+        if self.daemon == "rootless" and self.user is not None:
+            raise ValueError(
+                "execution.user cannot be set with daemon: rootless "
+                "(workers run as container root, mapped to the runtime's own user)"
+            )
+        return self
 
 
 class StoreConfig(_Strict):
@@ -611,6 +625,7 @@ class LoadedConfig(BaseModel):
             command_timeout_s=ex.command_timeout_seconds,
             max_output=ex.max_output_chars,
             input_limits=InputLimits(**ex.input_evidence.model_dump()),
+            daemon=ex.daemon,
         )
 
     def build_model_router(self, broker=None):
