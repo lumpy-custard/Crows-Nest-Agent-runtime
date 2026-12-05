@@ -512,7 +512,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
             inputs_root = cfg.resolve(cfg.runtime.execution.workspace_root) / "inputs"
             if inputs_root.is_dir():
                 for d in inputs_root.iterdir():
-                    if d.is_dir() and not d.is_symlink() and d.name in finished:
+                    # A staging directory is a capture that never completed.
+                    task = d.name.removeprefix(".staging-")[:36]
+                    if d.is_dir() and not d.is_symlink() and task in finished:
                         removed_inputs += 1
                         if args.apply:
                             shutil.rmtree(d)

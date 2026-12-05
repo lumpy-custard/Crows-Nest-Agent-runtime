@@ -5,6 +5,7 @@ Skipped unless CROWSNEST_DOCKER_TESTS=1 and the worker image exists.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -242,12 +243,16 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
     code = tmp_path / "check"
     shutil.copytree(root / "checks" / "reconciliation", code)
     provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE)
-    task_id = f"t-{uuid.uuid4().hex[:8]}"
+    task_id = str(uuid.uuid4())
     e = provider.provision(
         EnvironmentRequest(
             task_id=task_id,
             attempt_id=uuid.uuid4().hex,
             shared_workspaces=(("recon", "read"),),
+            inputs=(
+                InputRequest(workspace="recon", path="invoices.csv"),
+                InputRequest(workspace="recon", path="payments.csv"),
+            ),
         )
     )
     try:
@@ -258,18 +263,11 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
             code_dir=code,
             command=("python3", "/check/check.py"),
             params={
-                "invoices": ParamRule(input=InputRule()),
-                "payments": ParamRule(input=InputRule()),
+                "invoices": ParamRule(required=True, input=InputRule()),
+                "payments": ParamRule(required=True, input=InputRule()),
                 "summary": ParamRule(),
                 "scope": ParamRule(),
             },
-        )
-        records = e.snapshot_inputs(
-            task_id,
-            [
-                InputRequest(workspace="recon", path="invoices.csv"),
-                InputRequest(workspace="recon", path="payments.csv"),
-            ],
         )
         invented = {
             "total_invoiced": 19348.09,
@@ -299,7 +297,7 @@ def test_reference_reconciliation_check_in_a_real_worker(tmp_path):
             deliverables={"reconciliation_summary": {"kind": "value", "value": invented}},
             shared=["recon"],
             cycle=0,
-            inputs={r.ref: r for r in records},
+            inputs=e.input_evidence,
         )
         assert not verdict.passed
         assert any("sum to 300" in f for f in verdict.findings)
@@ -373,9 +371,11 @@ def test_mandatory_report_coverage_end_to_end_in_real_workers(tmp_path, report_o
         assert any("net_difference as 2,074.74" in i for i in result.outstanding_issues)
 
 
-def test_agent_cannot_modify_a_read_only_input_and_checks_see_only_the_snapshot(tmp_path):
-    # ADR-46 in real containers: the agent's attempt to change the source fails, the
-    # input snapshot lives outside its mounts, and a check sees /inputs, not /shared.
+def test_agent_and_checks_work_on_the_same_immutable_input_snapshot(tmp_path):
+    # ADR-46 in real containers: the agent sees the snapshot, not the live source, and
+    # cannot change it (overwrite, append, delete, rename); an external change to the
+    # live source after capture reaches neither the agent nor the check, which sees
+    # /inputs and not /shared.
     from pathlib import Path
 
     from crowsnest_runtime.core.ports import CheckRun, InputRequest
@@ -387,26 +387,39 @@ def test_agent_cannot_modify_a_read_only_input_and_checks_see_only_the_snapshot(
     shutil.copy(root / "data" / "payments.csv", shared / "payments.csv")
     original = (shared / "payments.csv").read_bytes()
     provider = ContainerEnvironmentProvider(DockerBackend(), wm, image=IMAGE, command_timeout_s=20)
-    task_id = f"t-{uuid.uuid4().hex[:8]}"
+    task_id = str(uuid.uuid4())
     e = provider.provision(
         EnvironmentRequest(
-            task_id=task_id, attempt_id=uuid.uuid4().hex, shared_workspaces=(("recon", "read"),)
+            task_id=task_id,
+            attempt_id=uuid.uuid4().hex,
+            shared_workspaces=(("recon", "read"),),
+            inputs=(InputRequest(workspace="recon", path="payments.csv"),),
         )
     )
     try:
-        [record] = e.snapshot_inputs(
-            task_id, [InputRequest(workspace="recon", path="payments.csv")]
-        )
-        out = sh(
-            e,
-            "echo 'PAY-9,INV-9999,2026-10-31,100.00' >> /shared/recon/payments.csv; "
-            "rm -f /shared/recon/payments.csv; ls / ; ls /shared/recon",
-        )
-        assert (shared / "payments.csv").read_bytes() == original
-        assert "inputs" not in out["stdout"].split()  # the snapshot is not mounted
+        [record] = e.input_evidence.files
+        snapshot = wm.inputs_dir(task_id) / "files" / record.file
+        # An external process changes the live source after capture.
+        (shared / "payments.csv").write_bytes(original + b"PAY-8,INV-9999,2026-10-31,1.00\n")
+        changed = (shared / "payments.csv").read_bytes()
+        attacks = [
+            "echo 'PAY-9,INV-9999,2026-10-31,100.00' >> /shared/recon/payments.csv",
+            "echo 'x' > /shared/recon/payments.csv",
+            "rm -f /shared/recon/payments.csv",
+            "mv /shared/recon/payments.csv /shared/recon/old.csv",
+            "echo 'x' >> /inputs/recon/payments.csv",
+            "rm -f /inputs/recon/payments.csv",
+        ]
+        for attack in attacks:
+            assert sh(e, attack)["exit_code"] != 0, attack
+        seen = sh(e, "sha256sum /shared/recon/payments.csv /inputs/recon/payments.csv")
+        assert seen["stdout"].count(record.sha256) == 2  # the snapshot, not the live file
+        assert (shared / "payments.csv").read_bytes() == changed
+        assert snapshot.read_bytes() == original
+        assert hashlib.sha256(original).hexdigest() == record.sha256
         code = tmp_path / "probe"
         code.mkdir()
-        (code / "probe.sh").write_text("ls /inputs; ls /shared 2>&1 || true\n")
+        (code / "probe.sh").write_text("ls /inputs/recon; ls /shared/recon 2>&1 || true\n")
         res = e.run_check(
             CheckRun(
                 check_id="probe",
@@ -418,6 +431,7 @@ def test_agent_cannot_modify_a_read_only_input_and_checks_see_only_the_snapshot(
                 snapshot_inputs=True,
             )
         )
-        assert record.file in res.stdout and "recon" not in res.stdout
+        assert res.stdout.split()[0] == "payments.csv"
+        assert "No such file" in res.stdout  # no /shared view for a check with inputs
     finally:
         e.close()

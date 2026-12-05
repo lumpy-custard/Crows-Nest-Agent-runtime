@@ -5,14 +5,15 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from ..core.contracts import InputRecord
+from ..core.contracts import InputEvidence
 from ..core.ports import (
     CapturedFile,
     CheckRun,
     CheckRunResult,
     CheckUnavailable,
     EnvironmentRequest,
-    InputRequest,
+    InputLimits,
+    InputUnavailable,
     ToolProvider,
 )
 from .evidence import normalise_output_path, read_output_file, store_copy
@@ -40,6 +41,8 @@ class ContainerEnvironment:
         workspace: TaskWorkspace,
         tools: list[ToolProvider],
         spec: WorkerSpec,
+        input_evidence: InputEvidence | None = None,
+        input_store: InputStore | None = None,
     ) -> None:
         self._backend = backend
         self._workspaces = workspaces
@@ -49,7 +52,9 @@ class ContainerEnvironment:
         self._spec = spec
         self._closed = False
         self._checks_run = 0
-        self._inputs_dir = None
+        # The task's input evidence (ADR-46), captured or re-verified at provisioning.
+        self.input_evidence = input_evidence
+        self._input_store = input_store
         self.retained_outputs: list[str] = []
 
     @property
@@ -87,17 +92,19 @@ class ContainerEnvironment:
             content=captured.content,
         )
 
-    def snapshot_inputs(self, task_id: str, requests: list[InputRequest]) -> list[InputRecord]:
-        """Capture or re-verify the task's authoritative validation inputs (ADR-46)."""
-        store = InputStore(self._workspaces)
-        records = store.snapshot(task_id, requests, self._workspace.shared)
-        self._inputs_dir = store.directory(task_id)
-        return records
-
     def run_check(self, run: CheckRun) -> CheckRunResult:
         """Run a registered check in a fresh worker that sees only evidence and inputs."""
-        if run.snapshot_inputs and self._inputs_dir is None:
-            raise CheckUnavailable(f"check {run.check_id}: the task's inputs were not captured")
+        inputs_dir = None
+        if run.snapshot_inputs:
+            evidence, store = self.input_evidence, self._input_store
+            if evidence is None or store is None:
+                raise CheckUnavailable(f"check {run.check_id}: the task's inputs were not captured")
+            try:
+                # Re-verified before every validation: a check judges only intact evidence.
+                store.verify(str(evidence.task_id), evidence)
+            except InputUnavailable as exc:
+                raise CheckUnavailable(f"check {run.check_id}: {exc}") from None
+            inputs_dir = store.files_dir(str(evidence.task_id))
         evidence = self._evidence_dir(run.cycle)
         evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._checks_run += 1
@@ -107,10 +114,10 @@ class ContainerEnvironment:
                 Mount(source=evidence, target="/evidence", read_only=True),
                 Mount(source=run.code_dir, target="/check", read_only=True),
             ]
-            if run.snapshot_inputs:
+            if inputs_dir is not None:
                 # Authoritative inputs: the snapshot taken before the agent ran, never
                 # the live workspaces the agent (or anyone else) could have changed.
-                mounts.append(Mount(source=self._inputs_dir, target="/inputs", read_only=True))
+                mounts.append(Mount(source=inputs_dir, target="/inputs", read_only=True))
             else:
                 mounts += [
                     Mount(source=s.path, target=f"/shared/{s.workspace_id}", read_only=True)
@@ -173,6 +180,7 @@ class ContainerEnvironmentProvider:
         user: str | None = None,
         command_timeout_s: int = 60,
         max_output: int = 20_000,
+        input_limits: InputLimits | None = None,
     ) -> None:
         self._backend = backend
         self._workspaces = workspaces
@@ -181,6 +189,7 @@ class ContainerEnvironmentProvider:
         self._user = user
         self._timeout = command_timeout_s
         self._max_output = max_output
+        self._input_store = InputStore(workspaces, input_limits)
 
     def provision(self, request: EnvironmentRequest) -> ContainerEnvironment:
         # This attempt holds the task's lease, so any worker still labelled with
@@ -189,14 +198,47 @@ class ContainerEnvironmentProvider:
         if callable(reap):
             reap(request.task_id)
         ws = self._workspaces.create(request.task_id, request.attempt_id, request.shared_workspaces)
+        evidence = None
+        if request.inputs:
+            # Before the agent's worker exists (ADR-46): capture the task's input
+            # evidence, or re-verify the evidence an earlier attempt bound to the task.
+            store = self._input_store
+            try:
+                if request.input_binding is not None:
+                    evidence = store.verify(request.task_id, request.input_binding, request.inputs)
+                else:
+                    evidence = store.capture(request.task_id, request.inputs, ws.shared)
+            except BaseException:
+                self._workspaces.release(ws)
+                raise
         mounts = [
             Mount(source=ws.work, target="/workspace", read_only=False),
             Mount(source=ws.out, target="/out", read_only=False),
         ]
-        mounts += [
-            Mount(source=s.path, target=f"/shared/{s.workspace_id}", read_only=s.mode != "write")
-            for s in ws.shared
-        ]
+        protected = {f.workspace for f in evidence.files} if evidence else set()
+        files_dir = self._input_store.files_dir(request.task_id) if evidence else None
+        for s in ws.shared:
+            if s.workspace_id in protected:
+                # The agent works on the same snapshot its checks judge, never on the
+                # live source workspace.
+                assert files_dir is not None
+                mounts.append(
+                    Mount(
+                        source=files_dir / s.workspace_id,
+                        target=f"/shared/{s.workspace_id}",
+                        read_only=True,
+                    )
+                )
+            else:
+                mounts.append(
+                    Mount(
+                        source=s.path,
+                        target=f"/shared/{s.workspace_id}",
+                        read_only=s.mode != "write",
+                    )
+                )
+        if files_dir is not None:
+            mounts.append(Mount(source=files_dir, target="/inputs", read_only=True))
         spec = WorkerSpec(
             name=f"cn-{request.attempt_id[:32]}".lower(),
             image=self._image,
@@ -219,5 +261,12 @@ class ContainerEnvironmentProvider:
         )
         files = WorkspaceFiles(spec.mounts)
         return ContainerEnvironment(
-            self._backend, self._workspaces, handle, ws, [terminal, files], spec
+            self._backend,
+            self._workspaces,
+            handle,
+            ws,
+            [terminal, files],
+            spec,
+            input_evidence=evidence,
+            input_store=self._input_store,
         )

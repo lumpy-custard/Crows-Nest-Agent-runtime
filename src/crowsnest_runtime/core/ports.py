@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .contracts import Event, SideEffect, SideEffectLevel
+from .contracts import Event, InputEvidence, SideEffect, SideEffectLevel
 
 
 class _Port(BaseModel):
@@ -290,8 +290,10 @@ class ValidationEnvironment(Protocol):
     """Optional environment capabilities used by result validation (ADR-43).
 
     Files are read by the runtime, never taken on the model's word. Checks see
-    only the captured copies (read-only at ``/evidence``), the task's shared
-    workspaces (read-only at ``/shared``) and their own code (``/check``).
+    only the captured copies (read-only at ``/evidence``), their own code
+    (``/check``), and either the task's input snapshots (read-only at ``/inputs``,
+    ADR-46) or, for checks without authoritative inputs, the task's shared
+    workspaces (read-only at ``/shared``).
     """
 
     def capture(self, name: str, path: str, *, max_bytes: int, cycle: int) -> CapturedFile:
@@ -305,9 +307,10 @@ class ValidationEnvironment(Protocol):
     # Optional (ADR-46), detected rather than required so existing environments keep
     # working; a task with authoritative inputs fails closed without it:
     #
-    #   def snapshot_inputs(self, task_id: str, requests: list[InputRequest]) -> list[InputRecord]
-    #       Capture (first attempt) or re-verify (later attempts) the task's inputs.
-    #       Raises InputUnavailable.
+    #   input_evidence: InputEvidence | None
+    #       The evidence the environment captured or re-verified while provisioning,
+    #       for the ``inputs`` of its EnvironmentRequest. Provisioning raises
+    #       InputUnavailable when it cannot.
 
 
 @runtime_checkable
@@ -321,6 +324,19 @@ class EnvironmentRequest(_Port):
     task_id: str
     attempt_id: str
     shared_workspaces: tuple[tuple[str, Literal["read", "write"]], ...] = ()
+    # Authoritative validation inputs (ADR-46): captured before the agent's worker
+    # starts, or, when ``input_binding`` names the evidence an earlier attempt
+    # captured, re-verified against it and never captured again.
+    inputs: tuple[InputRequest, ...] = ()
+    input_binding: InputEvidence | None = None
+
+
+class InputLimits(_Port):
+    """Operator limits on a task's input evidence (ADR-46)."""
+
+    max_file_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
+    max_total_bytes: int = Field(default=1024 * 1024 * 1024, ge=1)
+    max_files: int = Field(default=1000, ge=1)
 
 
 # --- context --------------------------------------------------------------

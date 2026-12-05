@@ -5,8 +5,8 @@ Layout under the configured root::
     tasks/<task_id>/<attempt_id>/work   scratch, read-write, deleted on close
     tasks/<task_id>/<attempt_id>/out    authorised outputs, read-write, retained
     shared/<workspace_id>               shared task workspaces, by explicit grant
-    inputs/<task_id>                    snapshots of authoritative validation inputs
-                                        (ADR-46); never mounted into an agent worker
+    inputs/<task_id>                    input evidence: manifest.json and files/ (ADR-46);
+                                        workers see files/ read-only, never the manifest
 
 Workers only ever see directories created here. All paths are resolved and
 checked to stay inside the root, so ids cannot escape it.

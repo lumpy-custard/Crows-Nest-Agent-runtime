@@ -325,6 +325,16 @@ class CheckConfig(_Strict):
         return self
 
 
+class InputEvidenceConfig(_Strict):
+    """Limits on a task's input evidence snapshot (ADR-46). Protection itself is not
+    configurable: conflicting grants are always refused and snapshots are always
+    re-verified before validation."""
+
+    max_file_bytes: int = Field(default=100 * 1024 * 1024, ge=1, le=10 * 1024**3)
+    max_total_bytes: int = Field(default=1024**3, ge=1, le=100 * 1024**3)
+    max_files: int = Field(default=1000, ge=1, le=100_000)
+
+
 class ExecutionConfig(_Strict):
     """Isolated workers (ADR-36). Hardening is fixed in code and not configurable."""
 
@@ -336,6 +346,7 @@ class ExecutionConfig(_Strict):
     command_timeout_seconds: int = Field(default=60, ge=1, le=3_600)
     max_output_chars: int = Field(default=20_000, ge=1_000, le=1_000_000)
     limits: ResourceLimits = ResourceLimits()
+    input_evidence: InputEvidenceConfig = InputEvidenceConfig()
 
 
 class StoreConfig(_Strict):
@@ -583,6 +594,7 @@ class LoadedConfig(BaseModel):
 
         ``workspace_root`` overrides the configured root (evaluation runs use their own).
         """
+        from ..core.ports import InputLimits
         from ..execution.docker import DockerBackend
         from ..execution.environment import ContainerEnvironmentProvider
         from ..execution.workspace import WorkspaceManager
@@ -598,6 +610,7 @@ class LoadedConfig(BaseModel):
             user=ex.user,
             command_timeout_s=ex.command_timeout_seconds,
             max_output=ex.max_output_chars,
+            input_limits=InputLimits(**ex.input_evidence.model_dump()),
         )
 
     def build_model_router(self, broker=None):

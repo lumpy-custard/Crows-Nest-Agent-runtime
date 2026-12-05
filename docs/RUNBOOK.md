@@ -89,7 +89,19 @@ Suggested pilot starting point, for review:
 | `tasks_days` | 180 | The task record, result and action ledger. |
 | `inbox_days` | 30 | Must exceed Backbone's redelivery window. |
 
-**Input snapshots (ADR-46).** Tasks whose checks declare authoritative inputs keep a copy of each input under `<workspace_root>/inputs/<task_id>/` (mode 0700, files 0600, readable only by the runtime user). Disk use per task is at most the sum of its inputs, each bounded by the check rule's `max_bytes`. Estimate it as concurrent and retained tasks × input size. A task failing with `input_unavailable` means a source was missing, unsafe (a link, not a regular file, empty, too large) or writable through another grant, or that a snapshot taken by an earlier attempt was missing or altered. Do not repair snapshots by hand: they are evidence. Investigate, then resubmit the task.
+**Input evidence (ADR-46).**
+- **Where it lives.** Tasks whose checks declare authoritative inputs keep a copy of each input under `<workspace_root>/inputs/<task_id>/`, readable only by the runtime user: `manifest.json` plus `files/<workspace>/<path>`, with directories 0700 and files 0600.
+- **Storage.** Disk use per task is at most `execution.input_evidence.max_total_bytes` (default 1 GiB). Per file it is the smaller of the check rule's `max_bytes` and `max_file_bytes` (default 100 MiB). The number of files is at most `max_files` (default 1000). Estimate storage as (active + retained tasks) × their input size, and watch the volume holding `workspace_root`.
+- **Retention.** `prune --apply` removes snapshots and abandoned `.staging-*` directories of *finished* tasks under `outputs_days`. It never removes evidence of a queued, running or paused task. Do not delete snapshots by hand: a paused or recovering task that has lost its evidence fails closed.
+- **`input_unavailable` before the agent ran.** A source was missing, unsafe (a link, a special file, empty, too large), kept changing while it was captured, or was reachable through another grant. Fix the source or the grants, then resubmit.
+- **`input_unavailable` on a resumed or recovered task.** Its snapshot is missing, altered or substituted, or the task has no evidence bound to it. Treat it as an integrity incident:
+  1. Keep the directory and the journal.
+  2. Compare `manifest.json`'s SHA-256 with `input_evidence.manifest_sha256` in the task's latest checkpoint, and with the `inputs.captured` event.
+  3. Find out who changed it.
+  4. Submit a new task to validate against current sources.
+
+  Never repair or replace a snapshot: it is evidence.
+- **`validation_unavailable` with "does not match its hash".** The snapshot changed during the task. Handle it the same way.
 
 ## 6. Backup and restore
 - **Back up:** `crowsnest-runtime backup <new file>`. This is safe while running and checks integrity.

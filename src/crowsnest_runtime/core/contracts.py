@@ -330,16 +330,41 @@ class ArtifactRecord(_Contract):
 class InputRecord(_Contract):
     """An authoritative validation input, captured by the runtime before the agent
     ran (ADR-46). ``retained`` is the snapshot, relative to the execution workspace
-    root, outside anything an agent worker mounts; checks read it at ``/inputs/<file>``.
+    root; workers see it read-only at ``/inputs/<file>``.
     """
 
     ref: str  # "<workspace id>/<relative path>" as the task named it
-    workspace: str
-    path: str
-    file: str  # snapshot file name under /inputs
+    workspace: str  # the source workspace id
+    path: str  # the file's path inside that workspace
+    file: str  # the snapshot's path under /inputs
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     bytes: int = Field(ge=0)
     retained: str
+
+
+class InputEvidence(_Contract):
+    """The task's input evidence manifest (ADR-46): which source data the task was
+    started on, captured once for the task and never replaced. ``manifest_sha256`` is
+    the hash of the manifest file the runtime wrote, so the binding can be re-verified
+    on every attempt and before every validation."""
+
+    snapshot_id: UUID
+    task_id: UUID
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    captured_at: datetime
+    files: tuple[InputRecord, ...]
+
+    def identity(self) -> dict[str, Any]:
+        """What events and checks carry: ids and hashes, never host paths or content."""
+        return {
+            "snapshot_id": str(self.snapshot_id),
+            "manifest_sha256": self.manifest_sha256,
+            "captured_at": self.captured_at.isoformat(),
+            "files": [
+                f.model_dump(include={"ref", "workspace", "path", "sha256", "bytes"})
+                for f in self.files
+            ],
+        }
 
 
 class CoveredDeliverable(_Contract):
@@ -373,8 +398,10 @@ class ValidationRecord(_Contract):
     stages: tuple[str, ...] = ()
     deficiencies: tuple[str, ...] = ()
     artifacts: tuple[ArtifactRecord, ...] = ()
-    # The input snapshots the checks judged against (ADR-46).
+    # The input snapshots the checks judged against, and their manifest (ADR-46).
     inputs: tuple[InputRecord, ...] = ()
+    input_snapshot_id: UUID | None = None
+    input_manifest_sha256: str | None = None
     checks: tuple[CheckOutcome, ...] = ()
     reviewer: str | None = None
 
@@ -398,6 +425,8 @@ class Result(_Contract):
     artifacts: tuple[ArtifactRecord, ...] = ()
     # Every validation pass of this attempt, including corrected candidates.
     validation_evidence: tuple[ValidationRecord, ...] = ()
+    # The source data the task was started on and validated against (ADR-46).
+    input_evidence: InputEvidence | None = None
 
     @model_validator(mode="after")
     def _failure_needs_report(self) -> Result:
@@ -480,6 +509,11 @@ class Checkpoint(_Contract):
     validation_evidence: tuple[ValidationRecord, ...] = ()
     validation_status: ValidationStatus = ValidationStatus.NOT_RUN
     configuration_version: str
+    # The task's input evidence, bound durably the moment it is captured (ADR-46).
+    input_evidence: InputEvidence | None = None
+    # False only for the checkpoint written right after the inputs were captured,
+    # before the agent's first step: a resume from it starts the task afresh.
+    started: bool = True
 
 
 Result.model_rebuild()

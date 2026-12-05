@@ -34,7 +34,7 @@ from .contracts import (
     ActionRecord,
     Checkpoint,
     FailureReport,
-    InputRecord,
+    InputEvidence,
     ResourceUsage,
     Result,
     SideEffectLevel,
@@ -113,9 +113,9 @@ class _Run:
     # Registered checks this task's results must pass, with their parameters (ADR-43).
     checks: list[tuple[CheckSpec, dict[str, Any]]] = field(default_factory=list)
     evidence: list[ValidationRecord] = field(default_factory=list)
-    # Authoritative validation inputs to snapshot, and their snapshots (ADR-46).
+    # Authoritative validation inputs, and the task's input evidence (ADR-46).
     input_requests: list[InputRequest] = field(default_factory=list)
-    inputs: dict[str, InputRecord] = field(default_factory=dict)
+    input_evidence: InputEvidence | None = None
 
     def usage(self) -> ResourceUsage:
         return ResourceUsage(
@@ -211,9 +211,9 @@ class AgentRuntime:
         try:
             resume = journal.load()
             run = self._receive(contract, attempt_id, emit, journal)
-            self._provision(run)
+            self._provision(run, resume)
             catalogue = self._discover(run)
-            if resume.checkpoint is not None:
+            if resume.checkpoint is not None and resume.checkpoint.started:
                 self._restore(run, resume)
                 self._reconcile(run, catalogue, resume)
             elif resume.actions:
@@ -221,6 +221,9 @@ class AgentRuntime:
                     run, "inconsistent_state", "actions were recorded without a checkpoint"
                 )
             else:
+                if resume.checkpoint is not None:
+                    # Only the input evidence was bound: the agent never took a step.
+                    run.checkpoint_seq = resume.checkpoint.sequence
                 self._assemble_context(run, catalogue)
                 if run.definition.planning_required:
                     self._plan(run, catalogue)
@@ -362,42 +365,61 @@ class AgentRuntime:
         )
         return run
 
-    def _provision(self, run: _Run) -> None:
+    def _provision(self, run: _Run, resume: ResumeState) -> None:
         if self._environment is None:
             return
+        binding = None
+        if run.input_requests and resume.checkpoint is not None:
+            # Input evidence is bound to the task, not the attempt (ADR-46): a later
+            # attempt re-verifies it and never captures newer source data.
+            binding = resume.checkpoint.input_evidence
+            if binding is None:
+                raise self._fail(
+                    run,
+                    "input_unavailable",
+                    "the task has progressed without input evidence bound to it; "
+                    "submit a new task to validate against current sources",
+                )
         grants = run.contract.capability_scope.shared_workspaces
         request = EnvironmentRequest(
             task_id=str(run.contract.task_id),
             attempt_id=str(run.attempt_id),
             shared_workspaces=tuple((g.workspace_id, g.mode) for g in grants),
+            inputs=tuple(run.input_requests),
+            input_binding=binding,
         )
         try:
             run.environment = self._environment.provision(request)
+        except InputUnavailable as exc:
+            raise self._fail(run, "input_unavailable", str(exc)) from None
         except Exception as exc:  # noqa: BLE001
             raise self._fail(run, "environment_error", f"{type(exc).__name__}: {exc}") from None
         run.emit.emit("environment.ready", run.environment.describe())
         if run.input_requests:
-            self._capture_inputs(run)
+            self._bind_inputs(run, binding)
 
-    def _capture_inputs(self, run: _Run) -> None:
-        """Snapshot the authoritative validation inputs before the agent's first step,
-        or re-verify the snapshot taken by an earlier attempt (ADR-46)."""
-        snapshot = getattr(run.environment, "snapshot_inputs", None)
-        if not callable(snapshot):
+    def _bind_inputs(self, run: _Run, binding: InputEvidence | None) -> None:
+        """Take the input evidence the environment captured (or re-verified) before
+        the agent's worker started, and bind it durably to the task (ADR-46)."""
+        evidence = getattr(run.environment, "input_evidence", None)
+        wanted = {r.ref for r in run.input_requests}
+        if not isinstance(evidence, InputEvidence) or {f.ref for f in evidence.files} != wanted:
             raise self._fail(
                 run,
                 "input_unavailable",
                 "the execution environment cannot protect validation inputs",
             )
-        try:
-            records = snapshot(str(run.contract.task_id), list(run.input_requests))
-        except InputUnavailable as exc:
-            raise self._fail(run, "input_unavailable", str(exc)) from None
-        run.inputs = {r.ref: r for r in records}
-        run.emit.emit(
-            "inputs.captured",
-            {"inputs": [r.model_dump(exclude={"retained"}) for r in records]},
-        )
+        if binding is not None and evidence != binding:
+            raise self._fail(
+                run, "input_unavailable", "the input evidence differs from that bound to the task"
+            )
+        run.input_evidence = evidence
+        if binding is None:
+            run.emit.emit("inputs.captured", evidence.identity())
+            # Bound durably before the agent's first step.
+            self._checkpoint(run, started=False)
+        else:
+            run.emit.emit("inputs.verified", evidence.identity())
 
     def _release(self, run: _Run) -> None:
         env = run.environment
@@ -842,7 +864,7 @@ class AgentRuntime:
             env=env,
             checks=run.checks,
             cycle=run.corrections,
-            inputs=run.inputs,
+            inputs=run.input_evidence,
         )
         checks = list(report.stages)
         deficiencies = list(report.deficiencies)
@@ -877,6 +899,7 @@ class AgentRuntime:
                 validation_status=ValidationStatus.PASSED,
                 artifacts=tuple(report.artifacts),
                 validation_evidence=tuple(run.evidence),
+                input_evidence=run.input_evidence,
             )
             # The outcome travels with the event so publishers need no store lookups (ADR-41).
             run.emit.emit(
@@ -891,6 +914,11 @@ class AgentRuntime:
                     ],
                     "findings": list(result.findings),
                     "usage": result.resource_usage.model_dump(),
+                    **(
+                        {"input_evidence": run.input_evidence.identity()}
+                        if run.input_evidence
+                        else {}
+                    ),
                 },
             )
             return result
@@ -947,7 +975,11 @@ class AgentRuntime:
             stages=tuple(stages),
             deficiencies=tuple(d[:1_000] for d in deficiencies[:100]),
             artifacts=tuple(report.artifacts),
-            inputs=tuple(sorted(run.inputs.values(), key=lambda r: r.ref)),
+            inputs=run.input_evidence.files if run.input_evidence else (),
+            input_snapshot_id=run.input_evidence.snapshot_id if run.input_evidence else None,
+            input_manifest_sha256=(
+                run.input_evidence.manifest_sha256 if run.input_evidence else None
+            ),
             checks=tuple(report.checks),
             reviewer=reviewer,
         )
@@ -990,7 +1022,7 @@ class AgentRuntime:
 
     # ---------------------------------------------------------- durability
 
-    def _checkpoint(self, run: _Run) -> None:
+    def _checkpoint(self, run: _Run, *, started: bool = True) -> None:
         run.checkpoint_seq += 1
         run.journal.save_checkpoint(
             Checkpoint(
@@ -1007,6 +1039,8 @@ class AgentRuntime:
                 findings=run.findings,
                 validation_evidence=tuple(run.evidence),
                 configuration_version=f"{run.definition.name}@v{run.definition.version}",
+                input_evidence=run.input_evidence,
+                started=started,
             )
         )
 
@@ -1202,6 +1236,7 @@ class AgentRuntime:
             validation_status=validation,
             failure_report=report,
             validation_evidence=tuple(run.evidence),
+            input_evidence=run.input_evidence,
         )
         event = {
             TaskStatus.PAUSED: "task.paused",
@@ -1259,6 +1294,8 @@ def _evidence(record: ValidationRecord) -> dict[str, Any]:
             for a in record.artifacts
         ],
         "inputs": [i.model_dump(exclude={"retained"}) for i in record.inputs],
+        "input_snapshot_id": str(record.input_snapshot_id) if record.input_snapshot_id else None,
+        "input_manifest_sha256": record.input_manifest_sha256,
         "checks": [c.model_dump() for c in record.checks],
         "reviewer": record.reviewer,
     }
