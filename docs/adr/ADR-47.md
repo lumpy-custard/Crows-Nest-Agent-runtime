@@ -71,3 +71,13 @@ Each later stage (B to E) is a new reviewed release of that configuration, never
 - **Lost SELinux confinement.** The runtime container is not SELinux-confined (see Decision 2; SEC-01).
 - **Monitoring.** The platform owner withdrew the Prometheus, Grafana and Alertmanager decision on 2026-12-05: a custom Crows Nest Monitoring Service is being built in a separate workstream. This deployment installs no monitoring stack. The runtime keeps its standard endpoints, which that service can consume like any other: `/health`, `/ready`, and `/metrics` in the Prometheus text exposition format. It also keeps `crowsnest-runtime status --json` and its JSON logs.
 - **Still unverified on the host.** SELinux behaviour on the production host (Rocky Linux 9) has not been checked. The topology was verified on an SELinux-enforcing Fedora host.
+
+## Amendment (DEP-PR-01B, proposed 2026-12-14): dedicated runtime host
+The platform owner provisioned a dedicated VM for the runtime: `crowsnest-runtime`, 192.168.1.53, Rocky Linux 9.9, 2 vCPU, 4 GiB, SELinux enforcing, cgroup v2. The runtime is installed there instead of on the platform host (`crowsnest-prod`, 192.168.1.36). The infrastructure (ansible-infra-Crows-Nest DEP-PR-01B) handles it as follows:
+- **Placement.** Each component is placed on one host in a governed host manifest. A host deploys only its own components, and the runtime can never be deployed on the platform host.
+- **Vault.** The runtime host has its own Vault AppRole, bound to its address, which reads only its own deploy keys.
+- **Certification.** The runtime host has no Backbone checkout, so its deploy-time certification checks the governed Backbone pin instead.
+- **Stage A guard.** On every run the infrastructure checks the runtime's health, its hardening, the standard endpoints and the Stage A guard: intake closed, and the Backbone boundary unreachable until Stage B.
+- **Concurrency.** The approved maximum is one task at a time. The infrastructure refuses a release that accepts tasks and could run more, so production configuration moves to `max_concurrent: 1` with `--workers 1` (DEP-PR-05B) before any stage that accepts tasks.
+
+The compose topology, the two daemons, the SELinux exception (SEC-01) and Stage A are unchanged. Every check in this ADR is re-run on the dedicated host by the privileged preflight after bootstrap.
