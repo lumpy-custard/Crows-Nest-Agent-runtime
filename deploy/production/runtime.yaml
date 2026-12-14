@@ -41,8 +41,13 @@ results_dir: /var/lib/crowsnest/services/agent-runtime/var/results
 
 service:
   store: {backend: sqlite, path: /var/lib/crowsnest/services/agent-runtime/var/state/runtime.db}
-  max_concurrent: 2
-  reserved_for_directors: 1
+  # One task at a time on the dedicated runtime host (2 vCPU, 4 GiB;
+  # DEP-PR-01B). No slot is reserved for directors: with one slot, a
+  # reservation would leave no standard capacity. The compose file runs one
+  # worker to match, and the infrastructure refuses a release that accepts
+  # tasks with more.
+  max_concurrent: 1
+  reserved_for_directors: 0
 
 integration:
   human_requests: false

@@ -45,7 +45,7 @@ services:
       - -c
       - /srv/agent-runtime/config/runtime.yaml
       - --workers
-      - "2"
+      - "1"
       - --log-format
       - json
     volumes:

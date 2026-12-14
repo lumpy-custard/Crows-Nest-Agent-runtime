@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] — Single-task concurrency for the dedicated runtime host (DEP-PR-05B)
+### Changed
+- **Production runs at most one task at a time.** `deploy/production/runtime.yaml` sets `service.max_concurrent: 1` and `reserved_for_directors: 0`, and `deploy/compose.yaml` starts one worker (`--workers 1`). This matches the dedicated 2 vCPU / 4 GiB runtime host (infrastructure DEP-PR-01B), whose deployment refuses any release that accepts tasks with more. Stage A is unchanged: intake stays closed, so nothing executes.
+- Not yet deployed: production stays pinned to `8eb6183` until this change is released, independently accepted and certified.
+
 ## [0.8.1] — Unreleased — Production deployment (DEP-PR-05, ADR-47)
 ### Fixed
 - **Workers on a rootless Docker daemon could not write their workspaces.** They ran as the runtime's uid, which a rootless daemon maps to a subordinate uid. ADR-42's supported pilot daemon had never been tested; 7 of 15 Docker tests failed on it.

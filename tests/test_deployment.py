@@ -35,6 +35,13 @@ def test_production_workers_use_a_verified_rootless_daemon():
         assert path.startswith(VAR + "/")
 
 
+def test_at_most_one_task_executes_at_a_time():
+    svc = load_config(PROD).runtime.service
+    assert svc.max_concurrent == 1 and svc.reserved_for_directors == 0
+    command = yaml.safe_load(COMPOSE.read_text())["services"]["runtime"]["command"]
+    assert command[command.index("--workers") + 1] == "1"
+
+
 def test_compose_never_mounts_the_shared_rootful_socket():
     svc = yaml.safe_load(COMPOSE.read_text())["services"]["runtime"]
     volumes = svc["volumes"]

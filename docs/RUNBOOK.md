@@ -82,6 +82,7 @@ Alerts (thresholds from [SLO.md](SLO.md)):
 
 ### 4.2 Queue stalled or leases expired
 - Check that workers are running (`serving: N worker(s)` in the log at start) and that `--workers` ≤ `service.max_concurrent`. Standard work can only use `max_concurrent - reserved_for_directors` slots.
+- Production runs one task at a time (`max_concurrent: 1`, `--workers 1`, no director reservation). A queue that grows behind one long task is expected there; raising the limit is a reviewed configuration release and an infrastructure change (`crowsnest_agent_runtime_max_concurrent`), never an operational toggle.
 - Expired leases recover by themselves when a worker claims the task again. If they persist, a worker is stuck: restart the runtime.
 - Check that the model endpoint answers (`validate` checks the configuration only). Task failures that name the model point to the LLM Gateway.
 
