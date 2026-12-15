@@ -377,6 +377,28 @@ class SQLiteTaskStore:
                 moved.append(UUID(r["task_id"]))
         return moved
 
+    def defer(
+        self, lease: Lease, reason: str, *, refund: bool = True, max_attempts: int | None = None
+    ) -> TaskRecord:
+        with self._tx() as db:
+            self._fence(db, lease)
+            row = db.execute(
+                "SELECT attempts FROM tasks WHERE task_id = ?", (str(lease.task_id),)
+            ).fetchone()
+            attempts = max(row["attempts"] - 1, 0) if refund else row["attempts"]
+            status = TaskStatus.QUEUED
+            if not refund and max_attempts is not None and attempts >= max_attempts:
+                # Deferred again and again with the infrastructure reporting healthy:
+                # something is wrong with this task's workers; a person looks.
+                status, reason = TaskStatus.PAUSED, f"{reason}_repeatedly"
+            db.execute(
+                "UPDATE tasks SET status = ?, status_reason = ?, lease_owner = NULL, "
+                "lease_expires_at = NULL, attempts = ?, updated_at = ?, "
+                "version = version + 1 WHERE task_id = ?",
+                (status.value, reason, attempts, self._now(), str(lease.task_id)),
+            )
+        return self.get(lease.task_id)
+
     def finish(self, lease: Lease, result: Result) -> TaskRecord:
         if result.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
             raise InvalidTransition(f"cannot finish with status {result.status.value}")

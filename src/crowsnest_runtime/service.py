@@ -11,16 +11,20 @@ instead of repeating them.
 
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
 
 from .core.contracts import Checkpoint, Event, Priority, TaskContract
-from .core.journal import Control, LeaseLost, ResumeState, StoredAction
+from .core.journal import AttemptDeferred, Control, LeaseLost, ResumeState, StoredAction
 from .core.loop import AgentRuntime
 from .state.store import BudgetExtension, Capacity, CapacityClass, Lease, TaskRecord, TaskStore
+
+log = logging.getLogger(__name__)
 
 
 class StoreJournal:
@@ -102,11 +106,19 @@ class ExecutionService:
         *,
         settings: ServiceSettings | None = None,
         worker_id: str | None = None,
+        execution_available: Callable[[], bool] | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
         self.settings = settings or ServiceSettings()
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+        # ADR-48: no task is claimed while the execution infrastructure is unavailable.
+        self.execution_available = execution_available
+        # Called when an attempt defers: a fresh probe. Only a confirmed outage
+        # refunds the attempt, so a task whose own workers keep dying (with the
+        # daemon healthy) is bounded by max_attempts instead of looping.
+        self.execution_probe: Callable[[], bool] | None = None
+        self.deferred = 0
 
     # ---------------------------------------------------------- submission
 
@@ -120,6 +132,8 @@ class ExecutionService:
     def run_next(self) -> TaskRecord | None:
         """Recover lapsed leases, then claim and run one task. ``None`` if nothing ran."""
         self.store.requeue_expired(self.settings.max_attempts)
+        if self.execution_available is not None and not self.execution_available():
+            return None  # queued tasks wait; nothing is claimed or failed
         lease = self.store.claim(
             self.worker_id, self.settings.lease_seconds, self.settings.capacity
         )
@@ -133,6 +147,31 @@ class ExecutionService:
             return self.store.finish(lease, result)
         except LeaseLost:
             # Another worker owns the task now; this attempt's result is discarded.
+            return None
+        except AttemptDeferred as deferred:
+            # The infrastructure went away before anything uncertain happened: the
+            # task waits in the queue, uncounted, and resumes from its checkpoint.
+            self.deferred += 1
+            probe = self.execution_probe
+            try:
+                outage = probe is not None and not probe()
+            except Exception:  # noqa: BLE001 - a failing probe is an outage
+                outage = True
+            log.warning(
+                "task %s deferred (%s): %s",
+                contract.task_id,
+                "outage confirmed, attempt not counted" if outage else "attempt counted",
+                deferred.detail[:200],
+            )
+            try:
+                self.store.defer(
+                    lease,
+                    deferred.reason,
+                    refund=outage,
+                    max_attempts=self.settings.max_attempts,
+                )
+            except LeaseLost:
+                pass
             return None
 
     def drain(self, max_tasks: int | None = None) -> list[TaskRecord]:

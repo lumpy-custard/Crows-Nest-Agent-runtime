@@ -174,6 +174,15 @@ class TaskStore(Protocol):
 
     def finish(self, lease: Lease, result: Result) -> TaskRecord: ...
 
+    def defer(
+        self, lease: Lease, reason: str, *, refund: bool = True, max_attempts: int | None = None
+    ) -> TaskRecord:
+        """Re-queue a running task whose attempt stopped because the execution
+        infrastructure was unavailable (ADR-48). Checkpoints and the action ledger
+        are kept. Fenced by the lease. With ``refund`` the attempt is not counted;
+        without it, a task at ``max_attempts`` pauses as ``<reason>_repeatedly``."""
+        ...
+
     # --- director controls -------------------------------------------------
     def set_priority(self, task_id: UUID, priority: Priority) -> TaskRecord: ...
 

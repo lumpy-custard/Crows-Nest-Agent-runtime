@@ -23,7 +23,7 @@ from crowsnest_runtime.execution import (
     build_run_args,
 )
 from crowsnest_runtime.execution.docker import DockerBackend
-from crowsnest_runtime.execution.spec import BackendError, DaemonIdentity
+from crowsnest_runtime.execution.spec import BackendError, DaemonIdentity, DaemonUnavailable
 from crowsnest_runtime.execution.workspace import WorkspaceError
 
 # --- hardening ---------------------------------------------------------------
@@ -403,7 +403,7 @@ class _Daemon(FakeBackend):
     def daemon_identity(self) -> DaemonIdentity:
         self.asked += 1
         if not self.available:
-            raise BackendError("cannot reach the worker Docker daemon: connection refused")
+            raise DaemonUnavailable("cannot reach the worker Docker daemon: connection refused")
         return DaemonIdentity(daemon_id=self.daemon_id, rootless=self.rootless)
 
 
@@ -607,7 +607,9 @@ def test_a_daemon_replaced_while_provisioning_starts_no_worker(tmp_path):
 
 
 def test_check_workers_verify_the_daemon_too(tmp_path):
-    from crowsnest_runtime.core.ports import CheckRun, CheckUnavailable
+    # A changed daemon is the infrastructure, not the check: the attempt is
+    # deferred (DaemonMismatch is EnvironmentUnavailable), never a failed validation.
+    from crowsnest_runtime.core.ports import CheckRun, EnvironmentUnavailable
 
     backend = _Daemon(rootless=True)
     provider = _rootless_provider(tmp_path, backend)
@@ -618,7 +620,7 @@ def test_check_workers_verify_the_daemon_too(tmp_path):
         check_id="c", version=1, code_dir=str(code), command=("true",), stdin="{}", cycle=1
     )
     backend.daemon_id = "ENGINE-B"
-    with pytest.raises(CheckUnavailable, match="daemon changed"):
+    with pytest.raises(EnvironmentUnavailable, match="daemon changed"):
         env.run_check(run)
     assert len(backend.started) == 1
     env.close()

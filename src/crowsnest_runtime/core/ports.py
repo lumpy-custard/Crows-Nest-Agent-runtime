@@ -243,6 +243,17 @@ class InputRequest(_Port):
         return f"{self.workspace}/{self.path}"
 
 
+class EnvironmentUnavailable(Exception):
+    """The execution infrastructure (e.g. the worker daemon) is unavailable, and the
+    operation that raised this certainly did not start (DEP-PR-06, ADR-48).
+
+    Not the task's fault: the attempt is deferred and the task re-queued with its
+    checkpoints and action ledger intact, as after a crash, without counting the
+    attempt. Never raised when an effect may already have happened: that is
+    :class:`ToolOutcomeUnknown`.
+    """
+
+
 class CheckUnavailable(Exception):
     """A registered check could not run or produced no usable verdict.
 

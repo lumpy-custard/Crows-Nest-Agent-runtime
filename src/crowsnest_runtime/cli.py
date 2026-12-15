@@ -459,8 +459,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         stats = store.stats()
     finally:
         store.close()
+    # The worker daemon, checked once by this process (ADR-48). A new process is not
+    # bound to an engine id, so only reachability and mode are checked here; the
+    # serving process's /ready also reports a changed daemon.
+    execution = None
+    environment = cfg.build_environment()
+    if environment is not None and hasattr(environment, "verify_daemon"):
+        from .execution.health import ExecutionHealth
+
+        execution = ExecutionHealth(environment).probe()
+        stats["execution"] = execution.as_dict()
     # One exit status for both output formats: monitors read it, not the text (P6-01).
-    attention = stats["uncertain_actions"] or stats["publish_failures"] or stats["expired_leases"]
+    attention = (
+        stats["uncertain_actions"]
+        or stats["publish_failures"]
+        or stats["expired_leases"]
+        or (execution is not None and not execution.available)
+    )
     exit_code = 1 if attention else 0
     if args.json:
         _out(json.dumps(stats, indent=2))
@@ -475,6 +490,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     lag = stats["publish_lag"]
     _out(f"backbone lag:       {'not publishing' if lag is None else f'{lag} event(s)'}")
     _out(f"publish failures:   {stats['publish_failures']}")
+    if execution is not None:
+        _out(f"execution:          {execution.state} ({execution.detail[:120]})")
     return exit_code
 
 
@@ -661,22 +678,51 @@ def cmd_serve(args: argparse.Namespace) -> int:
     publisher, handler = _integration_parts(cfg, store)
     from .integration.metrics import ProcessMetrics, render
 
+    # ADR-48: one execution probe for readiness, workers and intake, against the
+    # same provider (and so the same bound daemon) the workers use.
+    health = None
+    environment = runtime.environment
+    if environment is not None and hasattr(environment, "verify_daemon"):
+        from .execution.health import ExecutionHealth
+
+        probe = cfg.runtime.execution.readiness
+        health = ExecutionHealth(
+            environment, interval_s=probe.probe_seconds, max_age_s=probe.max_age_seconds
+        )
+        for service in services:
+            service.execution_available = health.available
+            service.execution_probe = lambda h=health: h.probe().available
+        if handler is not None:
+            handler.set_execution(health.status)
+
     process_metrics = ProcessMetrics()
     intake = None
     if handler is not None:
 
-        def ready() -> bool:
+        def readiness() -> tuple[bool, dict[str, Any]]:
             try:
                 store.list_tasks(TaskStatus.RUNNING)
-                return True
+                store_ok = True
             except Exception:  # noqa: BLE001
-                return False
+                store_ok = False
+            details: dict[str, Any] = {"store": "ok" if store_ok else "unavailable"}
+            ok = store_ok
+            if health is not None:
+                status = health.status()
+                details["execution"] = status.as_dict()
+                ok = ok and status.available
+            return ok, details
 
         intake = make_server(
             handler,
             cfg.runtime.integration.intake,
-            ready=ready,
-            metrics=lambda: render(store.stats(), process_metrics),
+            readiness=readiness,
+            metrics=lambda: render(
+                store.stats(),
+                process_metrics,
+                execution=health.status() if health is not None else None,
+                deferred=sum(s.deferred for s in services),
+            ),
         )
     server = RuntimeServer(
         services,
@@ -701,9 +747,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if intake is not None
         else "no intake"
     )
+    execution = "no execution environment"
+    if health is not None:
+        # The first probe binds the runtime to the verified daemon before any worker
+        # starts. An unavailable daemon is not fatal: the runtime stays unready and
+        # recovers on its own when the daemon is back (ADR-48).
+        health.start()
+        first = health.status()
+        execution = f"execution {first.state}"
     _err(
         f"serving: {args.workers} worker(s), {where}, "
-        f"backbone publishing {'on' if publisher else 'off'}"
+        f"backbone publishing {'on' if publisher else 'off'}, {execution}"
     )
     server.start()
     try:
@@ -711,6 +765,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             pass
         server.join()
     finally:
+        if health is not None:
+            health.stop()
         store.close()
     return 0
 

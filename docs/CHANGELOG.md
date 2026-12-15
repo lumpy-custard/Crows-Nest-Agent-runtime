@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased] — Worker daemon lifecycle and operational resilience (DEP-PR-06, ADR-48)
+### Fixed
+- **Stale socket after a rootless daemon restart** (acceptance of `8eb6183`, finding 1). `deploy/compose.yaml` now mounts the daemon's socket *directory*, `RUNTIME_DOCKER_SOCKET_DIR`, read-only at `/run/crowsnest-docker`, instead of the socket file. A restarted daemon's new socket is seen without recreating the container.
+- **Root-owned directory at the socket path** (finding 2). The mount uses the long syntax with `bind.create_host_path: false`. A missing directory stops the container from starting instead of being created as root.
+- **`/ready` ignored execution** (finding 3). Readiness now requires a reachable worker daemon with the bound engine id and the declared mode.
+### Added
+- **Execution health.**
+    - A background probe (`execution.readiness.probe_seconds`, default 5; `max_age_seconds`, default 30) drives `/ready`, worker claiming and intake admission.
+    - `/ready` returns the execution state (`ready`, `unavailable`, `mismatch`, `unchecked`), daemon id, mode and detail.
+    - `status` reports `execution` and exits 1 when it is not ready.
+    - New metrics: `execution_state{state}` and `attempts_deferred_total`.
+- **Intake refuses new tasks while execution is unavailable,** with reason `execution_unavailable: ...` (after the `accept_tasks` check).
+- **Deferred attempts.** Daemon unreachable, daemon mismatch, or a worker found gone before a command is sent: the attempt returns to the queue under its lease and resumes from its checkpoint when execution is back (`TaskStore.defer`). Internal event `attempt.deferred`. The attempt is not counted when a fresh probe confirms the outage. With the daemon healthy it counts, and at `max_attempts` the task pauses as `execution_unavailable_repeatedly`.
+- **Interrupted commands are unknown outcomes.** A non-zero exit with the worker container gone, stopped or restarted is `WorkerInterrupted`: the action is `UNKNOWN` and the task pauses for a human (`uncertain_side_effect`). It is never re-run. An interrupted check defers instead.
+- `tools/daemon_lifecycle_check.py`: real-daemon check of crash, restart, replacement, missing socket directory and reboot ordering, using the real compose file.
+- Tests: `tests/test_daemon_lifecycle.py` (29 tests), and three real-daemon worker lifecycle tests in the Docker suite.
+### Changed
+- Failures are classified by the runtime's own `docker inspect` of the worker, never by command output, which the agent controls.
+- Stage A compose sets `network_mode: none`.
+- **Deployment interface:** `RUNTIME_DOCKER_SOCKET` is replaced by `RUNTIME_DOCKER_SOCKET_DIR`. The rootless daemon must listen on `docker.sock` in that directory (infrastructure DEP-PR-06B).
+### Security
+- SEC-03 reworded: the engine id is identification, not cryptographic authentication. Protection against a malicious daemon rests on the socket directory's ownership and mode.
+
 ## [Unreleased] — Single-task concurrency for the dedicated runtime host (DEP-PR-05B)
 ### Changed
 - **Production runs at most one task at a time.** `deploy/production/runtime.yaml` sets `service.max_concurrent: 1` and `reserved_for_directors: 0`, and `deploy/compose.yaml` starts one worker (`--workers 1`). This matches the dedicated 2 vCPU / 4 GiB runtime host (infrastructure DEP-PR-01B), whose deployment refuses any release that accepts tasks with more. Stage A is unchanged: intake stays closed, so nothing executes.

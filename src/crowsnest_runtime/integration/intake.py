@@ -130,12 +130,23 @@ class DeliveryHandler:
     """Applies deliveries to the task store. Transport-independent, for testing."""
 
     def __init__(
-        self, store: TaskStore, config: IntakeConfig, *, clock: Clock | None = None
+        self,
+        store: TaskStore,
+        config: IntakeConfig,
+        *,
+        clock: Clock | None = None,
+        execution: Callable[[], Any] | None = None,
     ) -> None:
         self._store = store
         self._cfg = config
         self._clock = clock or SystemClock()
         self._lock = threading.Lock()
+        # ADR-48: returns the execution status (``.available``, ``.state``); new
+        # tasks are refused while execution is unavailable.
+        self._execution = execution
+
+    def set_execution(self, execution: Callable[[], Any] | None) -> None:
+        self._execution = execution
 
     def handle(self, delivery: Delivery) -> Outcome:
         with self._lock:  # one delivery at a time keeps dedupe and effects simple
@@ -176,6 +187,15 @@ class DeliveryHandler:
         if kind == TASK_REQUESTED:
             if not self._cfg.accept_tasks:
                 raise _Rejected("task intake is disabled by the operator")
+            if self._execution is not None:
+                status = self._execution()
+                if not status.available:
+                    # Refused, not queued: the director learns at once and resubmits
+                    # later (task ids make resubmission idempotent).
+                    raise _Rejected(
+                        f"execution_unavailable: the execution infrastructure is "
+                        f"{status.state}; resubmit later"
+                    )
             req = _parse(TaskRequest, delivery.payload)
             contract = req.contract
             if contract.director_id != director:
@@ -334,6 +354,7 @@ def make_server(
     *,
     ready: Callable[[], bool] = lambda: True,
     metrics: Callable[[], str] | None = None,
+    readiness: Callable[[], tuple[bool, dict[str, Any]]] | None = None,
 ) -> ThreadingHTTPServer:
     """An HTTP server for Backbone deliveries plus ``/health``, ``/ready`` and ``/metrics``."""
 
@@ -360,8 +381,12 @@ def make_server(
             if self.path == "/health":
                 self._send(200, {"status": "ok"})
             elif self.path == "/ready":
-                ok = ready()
-                self._send(200 if ok else 503, {"status": "ready" if ok else "not_ready"})
+                if readiness is not None:
+                    ok, details = readiness()
+                else:
+                    ok, details = ready(), {}
+                body = {"status": "ready" if ok else "not_ready", **details}
+                self._send(200 if ok else 503, body)
             elif self.path == "/metrics" and metrics is not None:
                 data = metrics().encode("utf-8")
                 self.send_response(200)

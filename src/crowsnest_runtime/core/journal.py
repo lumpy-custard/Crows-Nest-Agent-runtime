@@ -46,6 +46,18 @@ class LeaseLost(Exception):
     """This worker no longer owns the task (fencing). Stop without writing anything."""
 
 
+class AttemptDeferred(Exception):
+    """The execution infrastructure became unavailable before anything uncertain
+    happened (DEP-PR-06, ADR-48). The attempt stops without a result; the caller
+    re-queues the task, uncounted, with its checkpoints and action ledger intact,
+    exactly as if the process had stopped at this point."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
 @runtime_checkable
 class Journal(Protocol):
     def load(self) -> ResumeState: ...

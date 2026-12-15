@@ -7,7 +7,8 @@ In production, the infrastructure repository installs the runtime from a release
 - **Two daemons.**
     - The shared rootful daemon runs the `runtime` container from `deploy/compose.yaml`.
     - The `agent-runtime` system user's own rootless daemon runs the workers.
-    - Only the rootless socket is mounted into the runtime (`RUNTIME_DOCKER_SOCKET`). Never mount the shared rootful socket.
+    - Only the rootless daemon's socket **directory** is mounted into the runtime (`RUNTIME_DOCKER_SOCKET_DIR`, normally `/run/user/<uid>/crowsnest-docker`, read-only, at `/run/crowsnest-docker`). Never mount the shared rootful socket, and never mount the socket file itself: a daemon restart replaces the file, and a mounted file would go stale (ADR-48).
+    - The rootless daemon's unit creates the directory (mode 0700) and listens on `docker.sock` inside it. Docker never creates it (`create_host_path: false`): if it is missing, the runtime container does not start, and the infrastructure watchdog starts it once the directory exists. Never create it as root.
 - **Paths.**
     - State: `/var/lib/crowsnest/services/agent-runtime/var`, owned by `agent-runtime`, mode 0700. It has the same path inside the container.
     - Configuration: `deploy/production/` from the release, read-only.
@@ -26,8 +27,19 @@ In production, the infrastructure repository installs the runtime from a release
   Moving to Stage B or later is a new reviewed runtime release and manifest pin, never an edit on the host.
 - **Commands.** In the container: `docker compose -f deploy/compose.yaml exec runtime crowsnest-runtime <command> -c /srv/agent-runtime/config/runtime.yaml`.
 - **SELinux.** The container runs with `label=disable`, because a confined container cannot connect to the rootless socket. Its other restrictions remain (ADR-47; security register SEC-01). Never set SELinux to permissive on the host to work around anything.
+- **Readiness reflects the worker daemon (ADR-48).** `/ready` is 503 unless the store answers and the worker daemon is verified. Its body names the state:
+
+  | `execution.state` | Meaning | What happens | Action |
+  |---|---|---|---|
+  | `ready` | the bound daemon answers, in the declared mode | tasks admitted (if intake is open) and run | none |
+  | `unavailable` | the daemon cannot be reached or parsed: crashed, restarting, socket missing | no task admitted or claimed; running attempts defer without using attempts | check the daemon; work resumes by itself when it is back |
+  | `mismatch` | another engine id, or the wrong mode | as above, until an operator acts | see "the worker Docker daemon changed" below |
+  | `unchecked` | the first probe has not finished | as unavailable | none; lasts seconds |
+
+  `/health` stays 200 throughout: the process is fine. Do not restart the runtime for an `unavailable` daemon; restart the daemon if it does not come back.
 - **"the worker Docker daemon changed since it was verified".** The runtime is bound to the first daemon it verified (its engine id), and starts no worker on another. Find out why the socket answers for a different daemon: was the user's Docker data root recreated, or was the socket redirected? Once the daemon is known to be the right one, restart the runtime container to bind to it.
-- **"cannot reach the worker Docker daemon".** Check the user service with `systemctl --user -M agent-runtime@ status docker`. Work resumes by itself when the same daemon is back.
+- **"cannot reach the worker Docker daemon".** Check the user service with `systemctl --user -M agent-runtime@ status docker`, and that `/run/user/<uid>/crowsnest-docker/docker.sock` exists. Work resumes by itself when the same daemon is back: the runtime reconnects through the mounted directory, with no container restart. Tasks it was running were deferred (`status_reason: execution_unavailable`) and continue from their last checkpoint. A command whose worker died while it ran becomes an uncertain action (4.3), never a silent retry.
+- **Engine id is not authentication (SEC-03).** The id check catches a replaced or redirected daemon, not an impostor run by root or the runtime user. Keep the socket directory 0700 and owned by `agent-runtime`, and nothing else listening at that path.
 - **Monitoring.** No Prometheus, Grafana or Alertmanager is installed: a Crows Nest Monitoring Service is being built separately. Until it exists, watch `/ready`, `crowsnest-runtime status` and the JSON logs. `/metrics` stays in the standard Prometheus text format for that service to scrape.
 
 ## 1. Install (single host, manual)
@@ -39,7 +51,7 @@ In production, the infrastructure repository installs the runtime from a release
 2. **Set up rootless Docker for that user** ([docs.docker.com/engine/security/rootless](https://docs.docker.com/engine/security/rootless/)). Then build the worker image as that user with `make worker-image`. Do not give the runtime a rootful Docker socket: that is root on the host.
 3. **Have Vault Agent render secrets** into `/run/agent-runtime/secrets`, mode 0600, owned by `agent-runtime`. Reference them in `credentials:` as `{file: /run/agent-runtime/secrets/<name>}`. The runtime refuses files that other users can read.
 4. **Choose a deployment:**
-   - **Container:** see section 0. `deploy/compose.yaml` needs `RUNTIME_UID`/`RUNTIME_GID` (the owner of the state directory) and `RUNTIME_DOCKER_SOCKET` (that user's rootless socket). Set `execution.daemon: rootless`.
+   - **Container:** see section 0. `deploy/compose.yaml` needs `RUNTIME_UID`/`RUNTIME_GID` (the owner of the state directory) and `RUNTIME_DOCKER_SOCKET_DIR` (the directory holding that user's rootless daemon socket, `docker.sock`; start the daemon with `-H unix://$XDG_RUNTIME_DIR/crowsnest-docker/docker.sock` after creating the directory with mode 0700). Set `execution.daemon: rootless`.
    - **Host:** install into `/opt/agent-runtime/venv` (`pip install .`), then copy `deploy/systemd/agent-runtime.service` to `/etc/systemd/system/` and `systemctl enable --now agent-runtime`.
 5. **Run `crowsnest-runtime validate`.** Act on every `note:` and `warning:` before going live.
 6. **Schedule the daily jobs** (systemd timers or cron, as `agent-runtime`):
@@ -48,7 +60,7 @@ In production, the infrastructure repository installs the runtime from a release
    - Delete backups older than the agreed backup retention.
 
 ## 2. Health and monitoring
-- **Liveness:** `GET /health` → 200. **Readiness:** `GET /ready` → 200 when the store answers.
+- **Liveness:** `GET /health` → 200. **Readiness:** `GET /ready` → 200 when the store answers and the worker daemon is verified (`execution.state: ready`); 503 with the state otherwise. The compose healthcheck uses `/ready`.
 - **Metrics:** scrape `GET /metrics` every 30 s. `crowsnest-runtime status` shows the same picture; it exits 1 when attention is needed.
 - **Logs:** `--log-format json`, one object per line, to the journal or Docker logs. Logs never contain secrets; if you ever see one, treat it as an incident (section 4.6).
 
@@ -64,6 +76,8 @@ Alerts (thresholds from [SLO.md](SLO.md)):
 | Publishing lag | `publish_lag_events` > 100 for 10 min | page | 4.5 |
 | Publish refused | `publish_failures` increases | ticket | 4.5 |
 | Worker errors | `worker_errors_total` increases | ticket | 4.1 |
+| Execution unavailable | `execution_state{state="ready"}` is 0 for 5 min | page | 4.7 |
+| Daemon mismatch | `execution_state{state="mismatch"}` is 1 | page | 4.7 |
 
 ## 3. Routine operations
 - **Stop and start:** `systemctl stop agent-runtime`, or `docker compose stop`. SIGTERM lets running attempts reach a checkpoint. A second signal exits immediately. Either way, interrupted tasks resume after their lease expires (`service.lease_seconds`, default 300 s).
@@ -98,6 +112,16 @@ Tell the requesting director or person. Nothing is lost by waiting: the task sta
 ### 4.5 Backbone publishing lag or refusals
 - **Lag growing:** check that Backbone is reachable, and check the mTLS certificate dates. Lag clears by itself once Backbone accepts events again, because publishing resumes from the durable cursor.
 - **Refusals:** `crowsnest-runtime publish` lists refused events and the reason (usually 422, a schema mismatch). This is a runtime/Backbone contract issue: raise it with the reason. Do not edit the journal.
+
+### 4.7 Worker daemon unavailable or mismatched (ADR-48)
+1. `crowsnest-runtime status` (exit 1 and an `execution:` line), or `curl` `/ready` from inside the container, shows the state and detail.
+2. **`unavailable`:**
+   - check the daemon as the runtime user: `systemctl --user -M agent-runtime@ status docker`, `journalctl --user -M agent-runtime@ -u docker`;
+   - check the socket directory: `ls -la /run/user/<uid>/crowsnest-docker`. It must be a directory owned by `agent-runtime`, mode 0700, containing `docker.sock`. If a root-owned directory or file is in its place, something mounted the socket with the old syntax: stop the runtime container, remove it, and let the infrastructure redeploy;
+   - restart the daemon if needed (`systemctl --user -M agent-runtime@ restart docker`). The runtime becomes ready within `execution.readiness.probe_seconds` of the daemon answering. No runtime restart is needed.
+3. **`mismatch`:** treat it as a possible security event (SEC-03). Find out why another daemon answers: a recreated data root, a changed unit, or something else listening. Only when the daemon is known to be the right one, restart the runtime container to bind to it.
+4. **After recovery:** tasks deferred during the outage continue by themselves (`execution_unavailable` disappears from `status_reason`). Check `uncertain_actions`: commands interrupted mid-flight need a human decision (4.3). New tasks refused with `execution_unavailable` were never queued. Their directors resubmit, and task ids make that idempotent.
+5. **Host reboot.** The runtime container may start before the runtime user's manager has created the socket directory. Docker then refuses to start it (`bind source path does not exist`), and the infrastructure watchdog starts it once the directory exists. If not, `crowsnest-runtime-watchdog` logs say why.
 
 ### 4.6 Suspected secret exposure or intake abuse
 1. Rotate the credential in Vault first.

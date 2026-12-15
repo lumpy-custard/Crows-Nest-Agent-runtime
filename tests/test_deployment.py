@@ -45,16 +45,43 @@ def test_at_most_one_task_executes_at_a_time():
 def test_compose_never_mounts_the_shared_rootful_socket():
     svc = yaml.safe_load(COMPOSE.read_text())["services"]["runtime"]
     volumes = svc["volumes"]
-    assert not any(v.split(":")[0] in ("/var/run/docker.sock", "/run/docker.sock") for v in volumes)
-    assert "${RUNTIME_DOCKER_SOCKET:?RUNTIME_DOCKER_SOCKET is required}:/run/docker.sock" in volumes
+    sources = [v.split(":")[0] if isinstance(v, str) else v["source"] for v in volumes]
+    assert not any("docker.sock" in s or s in ("/var/run", "/run") for s in sources)
     # The rootless daemon bind-mounts by host path: same path inside and out.
     assert f"{VAR}:{VAR}:rw" in volumes
     assert "./production:/srv/agent-runtime/config:ro" in volumes
 
 
+def test_compose_mounts_the_socket_directory_and_never_creates_it():
+    """ADR-48: a mounted socket FILE goes stale when the daemon restarts, and a
+    missing bind source is created by Docker as a root-owned directory."""
+    svc = yaml.safe_load(COMPOSE.read_text())["services"]["runtime"]
+    [sock] = [v for v in svc["volumes"] if isinstance(v, dict)]
+    assert sock == {
+        "type": "bind",
+        "source": "${RUNTIME_DOCKER_SOCKET_DIR:?RUNTIME_DOCKER_SOCKET_DIR is required}",
+        "target": "/run/crowsnest-docker",
+        "read_only": True,
+        "bind": {"create_host_path": False},
+    }
+    assert svc["environment"]["DOCKER_HOST"] == "unix:///run/crowsnest-docker/docker.sock"
+    # No short-syntax volume may name a socket path (short syntax creates sources).
+    assert all("sock" not in v for v in svc["volumes"] if isinstance(v, str))
+
+
+def test_readiness_covers_the_worker_daemon_in_production():
+    ready = load_config(PROD).runtime.execution.readiness
+    assert ready.probe_seconds <= 5 and ready.max_age_seconds <= 30
+    test = " ".join(
+        yaml.safe_load(COMPOSE.read_text())["services"]["runtime"]["healthcheck"]["test"]
+    )
+    assert "/ready" in test  # not /health: an unready runtime is reported unhealthy
+
+
 def test_compose_publishes_nothing_and_keeps_the_hardening():
     svc = yaml.safe_load(COMPOSE.read_text())["services"]["runtime"]
     assert "ports" not in svc and "networks" not in svc
+    assert svc["network_mode"] == "none"  # Stage A: no network, no egress
     assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"]
     assert "no-new-privileges:true" in svc["security_opt"]
     assert svc["user"].startswith("${RUNTIME_UID:?")

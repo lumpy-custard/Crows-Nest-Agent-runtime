@@ -637,3 +637,43 @@ def test_an_unavailable_daemon_starts_no_worker_after_a_good_check(tmp_path):
         provider.provision(_request())
     runner.host = os.environ.get("DOCKER_HOST")  # the same daemon back: work resumes
     provider.provision(_request()).close()
+
+
+# --- worker lifecycle (ADR-48) ------------------------------------------------------------
+
+
+def test_a_worker_killed_mid_command_is_an_unknown_outcome_not_a_failure(env):
+    import threading
+
+    from crowsnest_runtime.execution.spec import WorkerInterrupted
+
+    worker = env._handle.name
+    killer = threading.Timer(
+        1.5, lambda: subprocess.run(["docker", "kill", worker], capture_output=True, check=False)
+    )
+    killer.start()
+    try:
+        with pytest.raises(WorkerInterrupted):
+            sh(env, "sleep 15")
+    finally:
+        killer.cancel()
+
+
+def test_no_command_is_sent_to_a_worker_that_is_gone(env):
+    from crowsnest_runtime.core.ports import EnvironmentUnavailable
+    from crowsnest_runtime.execution.spec import WorkerLost
+
+    subprocess.run(["docker", "rm", "-f", env._handle.name], capture_output=True, check=True)
+    with pytest.raises(WorkerLost) as caught:
+        sh(env, "echo should-not-run")
+    assert isinstance(caught.value, EnvironmentUnavailable)
+
+
+def test_a_command_imitating_an_unreachable_daemon_is_an_ordinary_failure(env):
+    command = (
+        "echo 'Cannot connect to the Docker daemon at unix:///run/x.sock. "
+        "Is the docker daemon running?' >&2; exit 1"
+    )
+    r = env.tools[0].invoke(TERMINAL_TOOL, {"command": command}, uuid.uuid4().hex)
+    assert not r.ok and r.error == "exit code 1"
+    assert "Cannot connect to the Docker daemon" in str(r.output)

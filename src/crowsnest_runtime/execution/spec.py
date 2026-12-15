@@ -15,6 +15,8 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..core.ports import EnvironmentUnavailable, ToolOutcomeUnknown
+
 _IMAGE = re.compile(r"^[a-z0-9]+([._/:@-][a-z0-9]+)*$", re.IGNORECASE)
 # Container paths that must never be mounted over or exposed.
 _RESERVED_TARGETS = (
@@ -157,6 +159,27 @@ class WorkerHandle(_Spec):
 
 class BackendError(Exception):
     pass
+
+
+class DaemonUnavailable(BackendError, EnvironmentUnavailable):
+    """The worker daemon cannot be reached or does not identify itself. Transient:
+    work resumes when the same daemon is back (ADR-47, ADR-48)."""
+
+
+class DaemonMismatch(BackendError, EnvironmentUnavailable):
+    """The worker daemon is not the one declared or verified: wrong mode, or a
+    different engine id. Nothing runs until an operator has checked the daemon and
+    restarted the runtime (ADR-47)."""
+
+
+class WorkerLost(BackendError, EnvironmentUnavailable):
+    """The task's worker is no longer running, confirmed by the runtime before a
+    command was sent: the command certainly did not run (ADR-48)."""
+
+
+class WorkerInterrupted(BackendError, ToolOutcomeUnknown):
+    """The worker or its daemon went away while a command was running: whether the
+    command took effect is unknown. Never retried automatically (ADR-14, ADR-48)."""
 
 
 @dataclass(frozen=True)

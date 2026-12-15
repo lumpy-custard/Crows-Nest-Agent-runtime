@@ -8,16 +8,24 @@
 # Two Docker daemons, never one:
 #   - the host's shared rootful daemon runs this container (like every service);
 #   - the runtime user's own ROOTLESS daemon runs the isolated workers. Only that
-#     socket is mounted here. The shared rootful socket is never given to the
-#     runtime: it would be root on the host.
+#     daemon's socket directory is mounted here. The shared rootful socket is never
+#     given to the runtime: it would be root on the host.
+#
+# The socket DIRECTORY is mounted, never the socket file (ADR-48): a daemon restart
+# recreates the socket inside the same directory, so the runtime reconnects on its
+# own. A mounted socket file would keep pointing at the old, dead socket. The
+# directory must already exist (create_host_path: false): if it is missing, Docker
+# refuses to start this container instead of creating a root-owned directory where
+# the rootless daemon must put its socket.
 #
 # The state directory has the same path inside this container and on the host,
 # because the rootless daemon bind-mounts task workspaces by host path.
 #
 # Required environment (from the compose wrapper's env file):
-#   RUNTIME_UID, RUNTIME_GID   the agent-runtime system user owning the state dir
-#   RUNTIME_DOCKER_SOCKET      that user's rootless daemon socket,
-#                              e.g. /run/user/<uid>/docker.sock
+#   RUNTIME_UID, RUNTIME_GID     the agent-runtime system user owning the state dir
+#   RUNTIME_DOCKER_SOCKET_DIR    the directory holding that user's rootless daemon
+#                                socket, named docker.sock, e.g.
+#                                /run/user/<uid>/crowsnest-docker
 name: agent-runtime
 services:
   runtime:
@@ -39,7 +47,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 2m
     environment:
-      DOCKER_HOST: unix:///run/docker.sock
+      DOCKER_HOST: unix:///run/crowsnest-docker/docker.sock
     command:
       - serve
       - -c
@@ -51,9 +59,17 @@ services:
     volumes:
       - ./production:/srv/agent-runtime/config:ro
       - /var/lib/crowsnest/services/agent-runtime/var:/var/lib/crowsnest/services/agent-runtime/var:rw
-      - ${RUNTIME_DOCKER_SOCKET:?RUNTIME_DOCKER_SOCKET is required}:/run/docker.sock
-    # No published ports and no shared network in Stage A: nothing outside this
-    # container can reach the intake. Backbone delivery is added at activation.
+      - type: bind
+        source: ${RUNTIME_DOCKER_SOCKET_DIR:?RUNTIME_DOCKER_SOCKET_DIR is required}
+        target: /run/crowsnest-docker
+        read_only: true
+        bind:
+          create_host_path: false
+    # No published ports and no network at all in Stage A: nothing outside this
+    # container can reach the intake, and the runtime has no egress. The worker
+    # daemon is reached over its Unix socket and the healthcheck over loopback.
+    # Backbone delivery adds a network at activation, in a reviewed release.
+    network_mode: none
     healthcheck:
       test:
         - CMD

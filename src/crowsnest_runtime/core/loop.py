@@ -44,12 +44,20 @@ from .contracts import (
     ValidationStatus,
 )
 from .events import EventEmitter
-from .journal import Control, InMemoryJournal, Journal, ResumeState, StoredAction
+from .journal import (
+    AttemptDeferred,
+    Control,
+    InMemoryJournal,
+    Journal,
+    ResumeState,
+    StoredAction,
+)
 from .ports import (
     Clock,
     ContextProvider,
     EnvironmentProvider,
     EnvironmentRequest,
+    EnvironmentUnavailable,
     EventSink,
     InputRequest,
     InputUnavailable,
@@ -192,6 +200,12 @@ class AgentRuntime:
 
     # ------------------------------------------------------------------ run
 
+    @property
+    def environment(self) -> Any:
+        """The execution environment provider (``None`` without one): readiness
+        probes the same provider, so it reports the daemon the workers are bound to."""
+        return self._environment
+
     def run(self, contract: TaskContract, journal: Journal | None = None) -> Result:
         """Run (or resume, if ``journal`` holds prior state) one attempt of ``contract``.
 
@@ -231,6 +245,11 @@ class AgentRuntime:
             return self._act(run, catalogue)
         except _Stop as stop:
             return stop.result
+        except EnvironmentUnavailable as exc:
+            # Nothing uncertain happened: stop as after a crash, to resume later.
+            if run is None:
+                raise AttemptDeferred("execution_unavailable", str(exc)) from None
+            raise self._defer(run, str(exc)) from None
         finally:
             if run is not None and run.environment is not None:
                 self._release(run)
@@ -392,6 +411,8 @@ class AgentRuntime:
             run.environment = self._environment.provision(request)
         except InputUnavailable as exc:
             raise self._fail(run, "input_unavailable", str(exc)) from None
+        except EnvironmentUnavailable as exc:
+            raise self._defer(run, str(exc)) from None
         except Exception as exc:  # noqa: BLE001
             raise self._fail(run, "environment_error", f"{type(exc).__name__}: {exc}") from None
         run.emit.emit("environment.ready", run.environment.describe())
@@ -672,6 +693,18 @@ class AgentRuntime:
         )
         try:
             outcome = provider.invoke(name, dict(arguments), intent.idempotency_key)
+        except EnvironmentUnavailable as exc:
+            # Confirmed by the runtime before the call was sent: it did not run.
+            # Record that, then stop as after a crash; the task resumes when the
+            # infrastructure is back, and the agent sees the call was not executed.
+            self._settle(
+                run,
+                intent,
+                arguments,
+                ToolResult(ok=False, error=f"not executed: {exc}"),
+                intended.event_id,
+            )
+            raise self._defer(run, str(exc)) from None
         except Exception as exc:  # noqa: BLE001
             # The provider could not tell us what happened. For non-idempotent
             # tools we must not guess or retry: pause and escalate.
@@ -1268,6 +1301,11 @@ class AgentRuntime:
         return self._finish(
             run, TaskStatus.CANCELLED, "cancelled", "cancelled on request", resumable=False
         )
+
+    def _defer(self, run: _Run, detail: str) -> AttemptDeferred:
+        # Not a task outcome: no result, no milestone. The store re-queues the task.
+        run.emit.emit("attempt.deferred", {"reason": "execution_unavailable", "detail": detail})
+        return AttemptDeferred("execution_unavailable", detail)
 
     def _fail(self, run: _Run, reason: str, detail: str, **kw: Any) -> _Stop:
         return self._finish(run, TaskStatus.FAILED, reason, detail, resumable=False, **kw)

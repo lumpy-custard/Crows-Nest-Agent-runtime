@@ -335,6 +335,20 @@ class InputEvidenceConfig(_Strict):
     max_files: int = Field(default=1000, ge=1, le=100_000)
 
 
+class ReadinessConfig(_Strict):
+    """How often the worker daemon is probed for readiness (ADR-48), and how old a
+    verdict may be before it is distrusted (then the runtime reports unready)."""
+
+    probe_seconds: float = Field(default=5, ge=0.2, le=300)
+    max_age_seconds: float = Field(default=30, ge=1, le=3_600)
+
+    @model_validator(mode="after")
+    def _age_covers_interval(self) -> ReadinessConfig:
+        if self.max_age_seconds < self.probe_seconds:
+            raise ValueError("readiness.max_age_seconds must be at least probe_seconds")
+        return self
+
+
 class ExecutionConfig(_Strict):
     """Isolated workers (ADR-36). Hardening is fixed in code and not configurable."""
 
@@ -352,6 +366,7 @@ class ExecutionConfig(_Strict):
     max_output_chars: int = Field(default=20_000, ge=1_000, le=1_000_000)
     limits: ResourceLimits = ResourceLimits()
     input_evidence: InputEvidenceConfig = InputEvidenceConfig()
+    readiness: ReadinessConfig = ReadinessConfig()
 
     @model_validator(mode="after")
     def _rootless_has_no_worker_user(self) -> ExecutionConfig:

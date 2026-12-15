@@ -70,7 +70,15 @@ def _escape(v: str) -> str:
     return v.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
-def render(stats: dict[str, Any], process: ProcessMetrics | None = None) -> str:
+EXECUTION_STATES = ("ready", "unavailable", "mismatch", "unchecked")
+
+
+def render(
+    stats: dict[str, Any],
+    process: ProcessMetrics | None = None,
+    execution: Any = None,
+    deferred: int | None = None,
+) -> str:
     out: list[str] = []
 
     def gauge(name: str, help_text: str, rows: list[tuple[dict[str, str] | None, float]]):
@@ -123,6 +131,20 @@ def render(stats: dict[str, Any], process: ProcessMetrics | None = None) -> str:
         "Backbone deliveries received, by outcome.",
         [({"outcome": o}, n) for o, n in sorted(stats["deliveries"].items())],
     )
+    if execution is not None:
+        # ADR-48: one series per state, 1 for the current one (a bounded set).
+        gauge(
+            "execution_state",
+            "Worker daemon state: ready, unavailable, mismatch or unchecked.",
+            [({"state": st}, 1 if execution.state == st else 0) for st in EXECUTION_STATES],
+        )
+    if deferred is not None:
+        out.append(
+            f"# HELP {PREFIX}_attempts_deferred_total Attempts deferred because execution "
+            "was unavailable."
+        )
+        out.append(f"# TYPE {PREFIX}_attempts_deferred_total counter")
+        out.append(_line("attempts_deferred_total", deferred))
     if process is not None:
         with process._lock:
             out.append(f"# HELP {PREFIX}_attempts_total Attempts finished by this process.")

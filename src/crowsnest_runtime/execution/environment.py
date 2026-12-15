@@ -14,6 +14,7 @@ from ..core.ports import (
     CheckRunResult,
     CheckUnavailable,
     EnvironmentRequest,
+    EnvironmentUnavailable,
     InputLimits,
     InputUnavailable,
     ToolProvider,
@@ -21,7 +22,16 @@ from ..core.ports import (
 from .evidence import normalise_output_path, read_output_file, store_copy
 from .files import WorkspaceFiles
 from .inputs import InputStore
-from .spec import BackendError, ExecutionBackend, Mount, ResourceLimits, WorkerHandle, WorkerSpec
+from .spec import (
+    BackendError,
+    DaemonMismatch,
+    ExecutionBackend,
+    Mount,
+    ResourceLimits,
+    WorkerHandle,
+    WorkerInterrupted,
+    WorkerSpec,
+)
 from .terminal import TerminalTool
 from .workspace import TaskWorkspace, WorkspaceManager
 
@@ -149,6 +159,8 @@ class ContainerEnvironment:
             # Checks are workers too: the daemon is verified again right before.
             self._verify_daemon()
             handle = self._backend.start(spec)
+        except EnvironmentUnavailable:
+            raise  # the infrastructure, not the check: the attempt is deferred (ADR-48)
         except BackendError as exc:
             raise CheckUnavailable(f"check {run.check_id} could not start: {exc}") from None
         try:
@@ -159,6 +171,12 @@ class ContainerEnvironment:
                 max_output=run.max_output,
                 stdin=run.stdin,
             )
+        except EnvironmentUnavailable:
+            raise
+        except WorkerInterrupted as exc:
+            # A check only reads evidence: running it again is safe, so an interrupted
+            # check defers the attempt instead of failing validation (ADR-48).
+            raise EnvironmentUnavailable(f"check {run.check_id}: {exc}") from None
         except BackendError as exc:
             raise CheckUnavailable(f"check {run.check_id} failed to run: {exc}") from None
         finally:
@@ -230,25 +248,34 @@ class ContainerEnvironmentProvider:
         identify = getattr(self._backend, "daemon_identity", None)
         if identify is None:
             if self._daemon == "rootless":
-                raise BackendError("cannot verify that the worker daemon is rootless")
+                raise DaemonMismatch("cannot verify that the worker daemon is rootless")
             return
         identity = identify()
         if self._daemon == "rootless" and not identity.rootless:
-            raise BackendError(
+            raise DaemonMismatch(
                 "execution.daemon is rootless, but the Docker daemon is not: "
                 "refusing to run workers as root on the host"
             )
         if self._daemon == "rootful" and identity.rootless:
-            raise BackendError("the Docker daemon is rootless: set execution.daemon: rootless")
+            raise DaemonMismatch("the Docker daemon is rootless: set execution.daemon: rootless")
         with self._daemon_lock:
             if self._daemon_id is None:
                 self._daemon_id = identity.daemon_id
             elif identity.daemon_id != self._daemon_id:
-                raise BackendError(
+                raise DaemonMismatch(
                     f"the worker Docker daemon changed since it was verified "
                     f"({self._daemon_id} -> {identity.daemon_id}): refusing to start "
                     "workers; check the daemon, then restart the runtime"
                 )
+
+    @property
+    def daemon_mode(self) -> str:
+        return self._daemon
+
+    @property
+    def bound_daemon_id(self) -> str | None:
+        """The engine id this runtime is bound to, once a daemon has been verified."""
+        return self._daemon_id
 
     def _worker_user(self) -> str:
         if self._daemon == "rootless":
