@@ -667,3 +667,50 @@ def test_status_exits_nonzero_when_the_worker_daemon_is_unreachable(tmp_path):
     )
     assert proc.returncode == 1, proc.stderr
     assert json.loads(proc.stdout)["execution"]["state"] == "unavailable"
+
+
+# --- no duplicate external effects across deferral and resumption --------------------------
+
+
+def test_a_completed_command_is_not_repeated_when_a_deferred_task_resumes(world, daemon):
+    """The runtime never re-executes a settled action on resumption: work done
+    before the deferral is restored from the checkpoint and ledger, and the
+    resumed model is shown it (so it has no reason to ask again)."""
+    contract = _submit(world)
+    first = "echo pay >> /out/ledger"
+    second = "echo report >> /out/ledger"
+    svc = world(
+        [
+            plan("pay", "report"),
+            call("terminal.exec", command=first),
+            call("terminal.exec", command=second),
+        ]
+    )
+    original_exec = daemon.exec
+    failed = []
+
+    def exec_failing_on_second(handle, argv, **kw):
+        if second in " ".join(argv) and not failed:
+            failed.append(True)
+            raise WorkerLost("worker gone before the command was sent")
+        return original_exec(handle, argv, **kw)
+
+    daemon.exec = exec_failing_on_second
+    assert svc.run_next() is None  # deferred at the second command
+    assert world.store.get(contract.task_id).status is TaskStatus.QUEUED
+
+    # A fresh model that reads its transcript, as a real one does.
+    seen = []
+
+    def next_step(request):
+        text = str(request.messages)
+        seen.append(text)
+        return call("terminal.exec", command=second if first in text else first)
+
+    resumed = world([next_step, final(summary="done")])
+    done = resumed.run_next()
+    assert done is not None and done.status is TaskStatus.COMPLETED, done
+    runs = [" ".join(c) for c in daemon.commands]
+    assert sum(first in r for r in runs) == 1, runs  # never repeated by the runtime
+    assert sum(second in r for r in runs) == 1, runs  # run once, after "not executed"
+    assert first in seen[0] and "not executed" in seen[0]

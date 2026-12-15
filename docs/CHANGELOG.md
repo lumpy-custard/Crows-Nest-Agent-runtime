@@ -15,7 +15,7 @@
 - **Deferred attempts.** Daemon unreachable, daemon mismatch, or a worker found gone before a command is sent: the attempt returns to the queue under its lease and resumes from its checkpoint when execution is back (`TaskStore.defer`). Internal event `attempt.deferred`. The attempt is not counted when a fresh probe confirms the outage. With the daemon healthy it counts, and at `max_attempts` the task pauses as `execution_unavailable_repeatedly`.
 - **Interrupted commands are unknown outcomes.** A non-zero exit with the worker container gone, stopped or restarted is `WorkerInterrupted`: the action is `UNKNOWN` and the task pauses for a human (`uncertain_side_effect`). It is never re-run. An interrupted check defers instead.
 - `tools/daemon_lifecycle_check.py`: real-daemon check of crash, restart, replacement, missing socket directory and reboot ordering, using the real compose file.
-- Tests: `tests/test_daemon_lifecycle.py` (29 tests), and three real-daemon worker lifecycle tests in the Docker suite.
+- Tests: `tests/test_daemon_lifecycle.py` (30 tests), and three real-daemon worker lifecycle tests in the Docker suite.
 ### Changed
 - Failures are classified by the runtime's own `docker inspect` of the worker, never by command output, which the agent controls.
 - Stage A compose sets `network_mode: none`.

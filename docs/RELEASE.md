@@ -49,4 +49,4 @@ Roll back when verification fails, or when an SLO is breached because of the rel
 4. Verify as in deploy step 5, and record the rollback and its cause in the changelog.
 
 ## Emergency stop
-Stop the runtime: `systemctl stop agent-runtime` or `docker compose stop`. Nothing is lost. Queued and paused tasks wait in the database, and Backbone holds and retries deliveries. To stop new work only, unbind the intake (`RUNTIME_INTAKE_BIND=127.0.0.1`) and restart.
+Stop the runtime: `systemctl stop agent-runtime` or `docker compose stop`. On the production host, first create `/etc/crowsnest/agent-runtime-watchdog.hold` and stop `crowsnest-ansible-pull.timer` and `.path`. Otherwise the infrastructure watchdog (ADR-48) and ansible-pull start the runtime again (see ansible-infra `docs/production-hosts.md`). Nothing is lost. Queued and paused tasks wait in the database, and Backbone holds and retries deliveries. To stop new work only, unbind the intake (`RUNTIME_INTAKE_BIND=127.0.0.1`) and restart.
