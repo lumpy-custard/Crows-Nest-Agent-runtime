@@ -1,6 +1,15 @@
 # Changelog
 
-## [Unreleased] — Worker daemon lifecycle and operational resilience (DEP-PR-06, ADR-48)
+## [0.9.0] — Release candidate (dated and tagged when approved; docs/RELEASE.md) — Worker daemon lifecycle, single-task concurrency, release integrity
+
+Includes DEP-PR-05B (single-task concurrency) and DEP-PR-06 (worker daemon lifecycle, ADR-48). Production stays at Stage A: the intake is closed and nothing executes.
+
+### Release integrity
+- **One version everywhere.** `pyproject.toml`, `service.yaml`, the package's `__version__`, the compose image tag (`crowsnest-agent-runtime:0.9.0`), the production worker image (`crowsnest-runtime-worker:0.9.0`) and this changelog's top heading are all 0.9.0, and `tests/test_release.py` keeps them equal.
+    - It corrects `8eb6183`. That shipped package and image version 0.8.0 under a changelog heading of 0.8.1, and `__version__` 0.1.0.
+- **Base images pinned by digest** (multi-arch index) in `docker/runtime.Dockerfile` and `docker/worker.Dockerfile`, enforced by the same test. A rebuild of a release uses the same bases.
+- **The production worker image is versioned,** never `:latest`.
+- **Immutable release tags.** `v<version>` is an annotated tag on the merge commit, created by a person and never moved or reused. Infrastructure pins the commit SHA and checks that the tag resolves to it (docs/RELEASE.md).
 ### Fixed
 - **Stale socket after a rootless daemon restart** (acceptance of `8eb6183`, finding 1). `deploy/compose.yaml` now mounts the daemon's socket *directory*, `RUNTIME_DOCKER_SOCKET_DIR`, read-only at `/run/crowsnest-docker`, instead of the socket file. A restarted daemon's new socket is seen without recreating the container.
 - **Root-owned directory at the socket path** (finding 2). The mount uses the long syntax with `bind.create_host_path: false`. A missing directory stops the container from starting instead of being created as root.
@@ -23,12 +32,11 @@
 ### Security
 - SEC-03 reworded: the engine id is identification, not cryptographic authentication. Protection against a malicious daemon rests on the socket directory's ownership and mode.
 
-## [Unreleased] — Single-task concurrency for the dedicated runtime host (DEP-PR-05B)
-### Changed
+### Changed: single-task concurrency for the dedicated runtime host (DEP-PR-05B)
 - **Production runs at most one task at a time.** `deploy/production/runtime.yaml` sets `service.max_concurrent: 1` and `reserved_for_directors: 0`, and `deploy/compose.yaml` starts one worker (`--workers 1`). This matches the dedicated 2 vCPU / 4 GiB runtime host (infrastructure DEP-PR-01B), whose deployment refuses any release that accepts tasks with more. Stage A is unchanged: intake stays closed, so nothing executes.
-- Not yet deployed: production stays pinned to `8eb6183` until this change is released, independently accepted and certified.
+- Not yet deployed: production stays pinned to `8eb6183` until 0.9.0 is approved, tagged, independently accepted and certified.
 
-## [0.8.1] — Unreleased — Production deployment (DEP-PR-05, ADR-47)
+## [0.8.1] — Shipped as `8eb6183` (2026-12-05) with version metadata 0.8.0; corrected in 0.9.0 — Production deployment (DEP-PR-05, ADR-47)
 ### Fixed
 - **Workers on a rootless Docker daemon could not write their workspaces.** They ran as the runtime's uid, which a rootless daemon maps to a subordinate uid. ADR-42's supported pilot daemon had never been tested; 7 of 15 Docker tests failed on it.
 ### Added
@@ -58,7 +66,7 @@
 - **Isolation tests.** New Docker tests check that the kernel applies CPU, memory and pids limits (cgroup files, CPU throttling, OOM kill), and that workers see no host paths or devices, cannot mount, and run with no new privileges and seccomp. They pass on both daemons.
 - **`docs/SECURITY-REGISTER.md`** records the approved exceptions: SEC-01 (`label=disable`), SEC-02 (container root on the rootless daemon) and SEC-03 (the residual window before `docker run`).
 
-## [0.8.0] — Unreleased — Phase 4.1: runtime-verified results; Phase 4.2–4.4: validation integrity
+## [0.8.0] — Untagged (merged before 0.8.1) — Phase 4.1: runtime-verified results; Phase 4.2–4.4: validation integrity
 ### Added
 - **File deliverables.** `kind: artifact` (with `media_type`) and `kind: structured`. The runtime reads the file itself, rejects links, paths outside `/out`, non-regular, empty, oversized, non-UTF-8 and invalid JSON/CSV files, applies the schema to the content, and keeps an integrity-hashed copy. `Result.artifacts` is the manifest.
 - **Canonical structured results.** A structured deliverable is the content of the JSON file the agent's code wrote.

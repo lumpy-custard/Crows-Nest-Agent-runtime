@@ -6,8 +6,10 @@ test:
 lint:
 	ruff check src tests tools && ruff format --check src tests tools
 
+# :latest is what tests and local development use; production names the
+# versioned tag (deploy/production/runtime.yaml), and the infrastructure builds it.
 worker-image:
-	docker build -f docker/worker.Dockerfile -t crowsnest-runtime-worker:latest docker
+	docker build -f docker/worker.Dockerfile -t crowsnest-runtime-worker:latest -t crowsnest-runtime-worker:$(VERSION) docker
 
 test-docker: worker-image
 	CROWSNEST_DOCKER_TESTS=1 python3 -m pytest -q tests/test_docker_integration.py

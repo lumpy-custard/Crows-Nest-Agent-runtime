@@ -22,7 +22,7 @@ from .core.loop import AgentRuntime
 from .core.ports import ModelRef, ModelRequest, ModelResponse, ToolSpec
 from .registry.definitions import AgentDefinition, AgentRole, InMemoryRegistry
 
-__version__ = "0.1.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "AgentDefinition",

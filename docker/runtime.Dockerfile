@@ -2,7 +2,9 @@
 #   make runtime-image
 # Runs as a non-root user. Configuration, agents, state and secrets are mounted
 # at run time; nothing secret is baked into the image.
-FROM python:3.13-slim AS build
+# Bases are pinned by digest (multi-arch index): a rebuild of the same release
+# uses the same bases. Update deliberately, in a reviewed release (docs/RELEASE.md).
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS build
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY src ./src
@@ -10,9 +12,9 @@ RUN pip wheel --no-cache-dir --wheel-dir /wheels .
 
 # The static docker CLI only (no daemon), for the docker worker backend. It talks
 # to a rootless daemon socket mounted by the operator; workers never see it (ADR-36).
-FROM docker:27-cli AS dockercli
+FROM docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS dockercli
 
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=build /wheels /wheels
 RUN pip install --no-cache-dir --no-index --find-links /wheels crowsnest-agent-runtime \

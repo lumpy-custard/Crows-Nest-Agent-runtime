@@ -27,7 +27,9 @@ registry: {source: files}
 execution:
   backend: docker
   daemon: rootless
-  image: crowsnest-runtime-worker:latest
+  # The worker image of this release, built by the infrastructure on the rootless
+  # daemon with this exact tag (never :latest, which another build could replace).
+  image: crowsnest-runtime-worker:0.9.0
   workspace_root: /var/lib/crowsnest/services/agent-runtime/var/workspaces
   command_timeout_seconds: 60
   max_output_chars: 20000
