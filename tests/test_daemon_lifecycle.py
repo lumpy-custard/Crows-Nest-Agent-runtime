@@ -584,6 +584,8 @@ def test_serve_readiness_and_admission_follow_the_daemon(tmp_path):
         **{k: v for k, v in os.environ.items() if not k.startswith(("CROWSNEST_", "DOCKER_"))},
         "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
         "FAKE_DOCKER_STATE": str(state),
+        # The package may not be installed (certification runs from the checkout).
+        "PYTHONPATH": str(ROOT / "src"),
     }
     proc = subprocess.Popen(
         [sys.executable, "-m", "crowsnest_runtime", "serve", "-c", str(tmp_path / "runtime.yaml")],
@@ -656,6 +658,7 @@ def test_status_exits_nonzero_when_the_worker_daemon_is_unreachable(tmp_path):
     env = {
         **{k: v for k, v in os.environ.items() if not k.startswith("CROWSNEST_")},
         "DOCKER_HOST": f"unix://{tmp_path}/no-daemon.sock",
+        "PYTHONPATH": str(ROOT / "src"),
     }
     proc = subprocess.run(
         [sys.executable, "-m", "crowsnest_runtime", "status", "--json", "-c", "runtime.yaml"],
