@@ -239,7 +239,11 @@ def test_delegation_with_retrieval_and_correction(harness):
     # Every envelope and trace passed Backbone's validation; the token never leaked.
     assert h.backbone.rejected == []
     assert "cn1.secret-broker-token" not in json.dumps(h.backbone.events)
-    assert any(t["attributes"]["task_id"] == tid for t in h.backbone.traces)
+    # The trace is posted just after the terminal event: wait for it, do not race it.
+    _wait(
+        lambda: any(t["attributes"]["task_id"] == tid for t in h.backbone.traces),
+        what=f"trace for {tid}",
+    )
 
 
 def test_escalation_for_approval_then_completion(harness):
