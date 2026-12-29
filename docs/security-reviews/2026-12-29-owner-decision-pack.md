@@ -1,6 +1,16 @@
 # SEC-01, SEC-02, SEC-03: recommendations, residual risks and proposed owner decisions
 
-**Date:** 2026-12-29. **Status:** **proposed, for the platform owner's review. Nothing here is recorded as accepted.** The security register keeps "owner decision pending" on all three entries until the owner approves the wording below, or amends it.
+**Date:** 2026-12-29. **Status: decided by the platform owner on 2026-12-30** (see "Decisions recorded" directly below). The proposals that follow are kept as the reasoning behind them.
+
+## Decisions recorded, 2026-12-30 (platform owner)
+
+| Entry | Decision | Scope and limits |
+|---|---|---|
+| SEC-01 | **Conditional security acceptance for connectivity-only Stage B**, with correction F0 | Holds only while admission is closed and the SB-1 network guards pass on every run. **Does not extend to Stage C or to any live task execution.** Option B is decided before Stage C (#231 item 2). |
+| SEC-02 | **Conditional security acceptance for connectivity-only Stage B** (no worker runs) | **Does not extend to Stage C or to any live task execution.** Worker SELinux confinement stays a mandatory Stage C prerequisite (#231 item 1, decided 2026-12-29). |
+| SEC-03 | **The DEP-PR-06 clarification is approved:** the engine id identifies the daemon and does not authenticate it | The owner asked for the transport's independent authentication to be verified. Done on 2026-12-30, read-only, on crowsnest-runtime: the rootless daemon listens only on `unix:///run/user/994/crowsnest-docker/docker.sock` (no TCP listener on the host except sshd); `/run/user/994` is `agent-runtime` 0700; a connect by another unprivileged user fails with `EACCES` before reaching the daemon; and every reconciliation asserts the socket directory's ownership (`agent_runtime_health`). The residual (R3-1, R3-2) is unchanged: root or code already running as `agent-runtime` can still present an impostor daemon. R3-3 closes when the watchdog Engine API change (infra PR #234) is in production. |
+
+The Backbone transport of Stage B is authenticated separately, in both directions, by mutual TLS at the Backbone boundary ingress (client certificate required; the runtime verifies the server against the configured CA and name). That is part of the Stage B release and its acceptance, not of SEC-03.
 
 **Basis:**
 - the engineering review [2026-12-28-pre-stage-b.md](2026-12-28-pre-stage-b.md), with its measurements;
