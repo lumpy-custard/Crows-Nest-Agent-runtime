@@ -25,6 +25,7 @@ Constraints:
 - The network is `external`: compose never creates it. A host without the reviewed network refuses to start the container.
 - The infrastructure restricts the network's egress to the Backbone boundary, TCP 8443 at one address. Any other destination is refused, including Vault (the SB-1 egress controls).
 - The Backbone name is pinned to its approved address with `extra_hosts` (`BACKBONE_ADDRESS`); the runtime needs no DNS name. Its certificate name is verified (`backbone.crowsnest.local`).
+- **No DNS.** On a user-defined network, Docker's embedded resolver (127.0.0.11) forwards other names to the host's resolvers, and it does so from the host, past the network's egress restriction. This was measured on the reference VM on 2026-12-30: `example.com` resolved from inside the restricted container. The container's resolver is therefore set to `RUNTIME_DNS`, a sink address in the Stage B subnet that the infrastructure reserves and that never answers. With it, no external name resolves (measured).
 - No ports are published. The intake (health, readiness, metrics and the closed delivery endpoint) listens on loopback only, so nothing on the network can reach it. The compose healthcheck runs inside the container.
 - No inbound delivery in Stage B (S6). Inbound delivery belongs to Stage C, with its own design and review, given Crows-Nest-Backbone#123.
 
@@ -60,7 +61,7 @@ Transitions are logged once, without paths or key material. The state is in `/re
 - It adds no database migration. Rolling back to Stage A means pinning 0.9.0 again, in the same revert as the firewall and the stage variable (S11).
 
 ## What the infrastructure must provide (Stage B roadmap phase B3)
-- The network, its egress restriction (only the boundary address, TCP 8443), and the evidence that nothing else is reachable from the container. **Docker's embedded DNS resolver is a hard B3 gate:** it must be measured from inside the container on the reference VM and shown blocked, since the runtime needs no DNS.
+- The network, its egress restriction (only the boundary address, TCP 8443), and the evidence that nothing else is reachable from the container. **Docker's embedded DNS resolver is a hard B3 gate:** it must be measured from inside the container on the reference VM and shown blocked, since the runtime needs no DNS. The infrastructure supplies `RUNTIME_DNS` (a sink in the reviewed subnet, outside Docker's address allocation range) and checks the container's DNS setting.
 - Backbone-side evidence that the runtime's certificate is verified, and a negative test with an untrusted certificate (see "What `connected` proves").
 - `RUNTIME_NETWORK`, `BACKBONE_ADDRESS` and `RUNTIME_SECRETS_DIR` in the compose environment.
 - Vault Agent templates for the three TLS files, owned by `agent-runtime`, mode 0600, in a directory that is not created by Docker.

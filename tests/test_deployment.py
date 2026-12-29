@@ -122,7 +122,10 @@ def test_compose_joins_one_external_network_and_publishes_nothing():
     assert svc["extra_hosts"] == [
         "backbone.crowsnest.local:${BACKBONE_ADDRESS:?BACKBONE_ADDRESS is required}"
     ]
-    assert "dns" not in svc and "links" not in svc
+    # Docker's embedded resolver forwards from the host, past the egress
+    # restriction: it must be pointed at the infrastructure's sink (ADR-49).
+    assert svc["dns"] == ["${RUNTIME_DNS:?RUNTIME_DNS is required}"]
+    assert "dns_search" not in svc and "dns_opt" not in svc and "links" not in svc
 
 
 def test_compose_publishes_nothing_and_keeps_the_hardening():

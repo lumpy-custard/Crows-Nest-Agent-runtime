@@ -27,7 +27,7 @@ In production, the infrastructure repository installs the runtime from a release
   Moving to Stage B or later is a new reviewed runtime release and manifest pin, never an edit on the host.
 - **Stage B (Backbone connectivity only, 0.10.0, ADR-49).**
     - Everything Stage A refuses is still refused: no agents, models, directors or credentials, `accept_tasks: false`, ceiling `read`. The intake listens on `127.0.0.1` only.
-    - The container joins one network, created and restricted by the infrastructure to the Backbone boundary (TCP 8443). `backbone.crowsnest.local` is pinned with `extra_hosts`. The Backbone CA, client certificate and key are rendered by Vault Agent into `RUNTIME_SECRETS_DIR`, mounted read-only at `/run/agent-runtime/secrets`. Without the network or the directory, compose refuses to start the container.
+    - The container joins one network, created and restricted by the infrastructure to the Backbone boundary (TCP 8443). `backbone.crowsnest.local` is pinned with `extra_hosts`, and the container's resolver is a sink (`RUNTIME_DNS`): no other name resolves. The Backbone CA, client certificate and key are rendered by Vault Agent into `RUNTIME_SECRETS_DIR`, mounted read-only at `/run/agent-runtime/secrets`. Without the network or the directory, compose refuses to start the container.
     - Nothing is published (`publish: false`). The connectivity check sends no request.
     - `/ready` reports `backbone` alongside `execution`; it **never** changes readiness:
 
@@ -36,7 +36,7 @@ In production, the infrastructure repository installs the runtime from a release
       | `connected` | TCP and mutual TLS completed, and the boundary did not refuse the certificate within `settle_seconds` | none. **Limitation:** this does not prove Backbone verified the certificate. A boundary that requests no certificate, or refuses it late, also shows `connected`. Stage B acceptance therefore needs Backbone-side evidence and a negative test (ADR-49) |
       | `misconfigured` | the CA file, certificate or key could not be read | expected for minutes after the first deployment, until Vault Agent renders the files. If it persists, check the files in `RUNTIME_SECRETS_DIR` (present, readable by `agent-runtime`, mode 0600) and Vault Agent's log. The runtime picks them up at the next probe, with no restart |
       | `rejected` | a TLS authentication failure: the boundary's certificate or name is not trusted, or the boundary refused the runtime's certificate | check certificate dates and the CA; check that the workload identity is enrolled in Backbone. Do not loosen verification |
-      | `unreachable` | no TCP connection, a timeout, a peer that is not a TLS service, or a hang-up during the handshake | check the boundary is up, the boundary firewall admits this host, and the host's egress restriction (infrastructure) |
+      | `unreachable` | no TCP connection, a timeout, a peer that is not a TLS service (or a TLS stream corrupted on the way), or a hang-up during the handshake | check the boundary is up, the boundary firewall admits this host, and the host's egress restriction (infrastructure) |
       | `unchecked` | the first probe has not finished | none |
 
       Do not restart the runtime for a Backbone state: it re-checks every `probe_seconds` (60 s) and recovers on its own.
@@ -141,7 +141,7 @@ Tell the requesting director or person. Nothing is lost by waiting: the task sta
 
 ### 4.6 Suspected secret exposure or intake abuse
 1. Rotate the credential in Vault first.
-2. Bind the intake to localhost (`RUNTIME_INTAKE_BIND=127.0.0.1`) or stop the runtime.
+2. Close the intake (a release with `integration.intake.accept_tasks: false` and the intake on `127.0.0.1`, as in Stages A and B) or stop the runtime. No environment variable rebinds the intake.
 3. Check `deliveries{outcome="rejected"}` and the inbox (`agent-runtime.request.rejected` events) for unexpected sources.
 4. Preserve the database and logs (a `backup`) before pruning anything.
 

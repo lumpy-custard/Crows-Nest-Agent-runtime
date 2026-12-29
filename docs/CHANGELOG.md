@@ -23,7 +23,9 @@ Stage B roadmap phase B2 (ADR-49). Production goes from Stage A to Stage B only 
     - `network_mode: none` is replaced by one **external** network, `${RUNTIME_NETWORK}`, which the infrastructure creates and restricts;
     - `extra_hosts` pins `backbone.crowsnest.local` to `${BACKBONE_ADDRESS}`;
     - the Backbone TLS directory `${RUNTIME_SECRETS_DIR}` is mounted read-only at `/run/agent-runtime/secrets` with `create_host_path: false`;
+    - `dns: ${RUNTIME_DNS}`, a sink address from the infrastructure. Without it, Docker's embedded resolver forwards names from the host, past the egress restriction (measured on the reference VM);
     - still no published ports; all hardening is unchanged.
+- The connectivity check reports a peer that is not a TLS service (an SSH banner, plain HTTP) as `unreachable`, not `rejected`.
 - `JsonHttpClient`'s TLS context is built by the shared `client_ssl_context`, with no change in behaviour.
 - RUNBOOK: the worker daemon is checked through the infrastructure's `crowsnest-agent-runtime-user-systemctl` helper and `journalctl _UID=...`, not `systemctl --user -M`, which SELinux refuses on the production hosts (DEP-PR-07).
 - Security register: the owner's decisions of 2026-12-30 on SEC-01, SEC-02 and SEC-03 (conditional acceptances for connectivity-only Stage B, and the SEC-03 clarification).

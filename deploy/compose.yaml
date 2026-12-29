@@ -38,6 +38,8 @@
 #   BACKBONE_ADDRESS             the Backbone boundary's approved IP address
 #   RUNTIME_SECRETS_DIR          the directory holding backbone-ca.pem,
 #                                backbone-client.pem and backbone-client.key
+#   RUNTIME_DNS                  a resolver address that answers nothing (a sink
+#                                in the Stage B subnet, reviewed by the infra)
 name: agent-runtime
 services:
   runtime:
@@ -89,6 +91,13 @@ services:
     networks: [backbone]
     extra_hosts:
       - "backbone.crowsnest.local:${BACKBONE_ADDRESS:?BACKBONE_ADDRESS is required}"
+    # No DNS. Docker's embedded resolver (127.0.0.11) would otherwise forward
+    # external names to the host's resolvers FROM THE HOST, past the network's
+    # egress restriction: measured on the reference VM (B3). The runtime needs
+    # no name but backbone.crowsnest.local (extra_hosts), so the resolver is
+    # pointed at a sink address that never answers.
+    dns:
+      - "${RUNTIME_DNS:?RUNTIME_DNS is required}"
     healthcheck:
       test:
         - CMD
