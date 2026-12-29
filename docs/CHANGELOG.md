@@ -1,6 +1,40 @@
 # Changelog
 
-## [0.9.0] — Release candidate (dated and tagged when approved; docs/RELEASE.md) — Worker daemon lifecycle, single-task concurrency, release integrity
+## [0.10.0] — Release candidate (dated and tagged when approved; docs/RELEASE.md) — Stage B: Backbone connectivity only
+
+Stage B roadmap phase B2 (ADR-49). Production goes from Stage A to Stage B only when the infrastructure's promotion PR pins this release and is merged, with the platform owner's explicit approval. Admission stays closed: no agent, model, director or credential, and the intake refuses every task.
+
+### Added
+- **Backbone connectivity check** (`integration.backbone.connectivity`, ADR-49). A mutual-TLS handshake with the Backbone boundary every `probe_seconds`. It verifies the server against the configured CA and name, presents the client certificate, waits `settle_seconds` for a refusal, and closes. It **sends no request**.
+    - The states are `connected`, `rejected`, `unreachable`, `misconfigured` and `unchecked`.
+    - It is reported in `/ready` (`backbone`) and `/metrics` (`crowsnest_runtime_backbone_connectivity_state`), and logged on change, without paths or key material.
+    - It **never gates readiness**: a Backbone outage does not make the container unhealthy.
+    - TLS material is re-read on every check, so a certificate rotated by Vault Agent is picked up without a restart. The check refuses to be configured without https, a CA file and a client certificate.
+- **`integration.backbone.publish`** (default `true`). `false` starts no publisher: no event, no trace. The Stage B production configuration uses it to configure the endpoint for the check alone.
+- ADR-49, Stage B topology.
+
+### Changed
+- **Production configuration is Stage B** (`deploy/production/runtime.yaml`):
+    - Backbone endpoint `https://backbone.crowsnest.local:8443` with mutual TLS from `/run/agent-runtime/secrets/backbone-{ca.pem,client.pem,client.key}`;
+    - `publish: false`; connectivity every 60 s;
+    - the intake listens on `127.0.0.1` (was `0.0.0.0` inside a network-less container);
+    - everything else is as in Stage A: no agents, models, directors or credentials, `accept_tasks: false`, ceiling `read`.
+- **Compose** (`deploy/compose.yaml`):
+    - `network_mode: none` is replaced by one **external** network, `${RUNTIME_NETWORK}`, which the infrastructure creates and restricts;
+    - `extra_hosts` pins `backbone.crowsnest.local` to `${BACKBONE_ADDRESS}`;
+    - the Backbone TLS directory `${RUNTIME_SECRETS_DIR}` is mounted read-only at `/run/agent-runtime/secrets` with `create_host_path: false`;
+    - still no published ports; all hardening is unchanged.
+- `JsonHttpClient`'s TLS context is built by the shared `client_ssl_context`, with no change in behaviour.
+- RUNBOOK: the worker daemon is checked through the infrastructure's `crowsnest-agent-runtime-user-systemctl` helper and `journalctl _UID=...`, not `systemctl --user -M`, which SELinux refuses on the production hosts (DEP-PR-07).
+- Security register: the owner's decisions of 2026-12-30 on SEC-01, SEC-02 and SEC-03 (conditional acceptances for connectivity-only Stage B, and the SEC-03 clarification).
+
+### Schema
+No migration. Rolling back to Stage A means pinning 0.9.0 again (ADR-49).
+
+### Images
+Base image digests are unchanged from 0.9.0.
+
+## [0.9.0] — 2026-12-15 — Worker daemon lifecycle, single-task concurrency, release integrity
 
 Includes DEP-PR-05B (single-task concurrency) and DEP-PR-06 (worker daemon lifecycle, ADR-48). Production stays at Stage A: the intake is closed and nothing executes.
 

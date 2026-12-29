@@ -71,6 +71,7 @@ def _escape(v: str) -> str:
 
 
 EXECUTION_STATES = ("ready", "unavailable", "mismatch", "unchecked")
+BACKBONE_STATES = ("connected", "rejected", "unreachable", "misconfigured", "unchecked")
 
 
 def render(
@@ -78,6 +79,7 @@ def render(
     process: ProcessMetrics | None = None,
     execution: Any = None,
     deferred: int | None = None,
+    backbone: Any = None,
 ) -> str:
     out: list[str] = []
 
@@ -137,6 +139,13 @@ def render(
             "execution_state",
             "Worker daemon state: ready, unavailable, mismatch or unchecked.",
             [({"state": st}, 1 if execution.state == st else 0) for st in EXECUTION_STATES],
+        )
+    if backbone is not None:
+        # ADR-49: the Backbone connectivity check, one series per state.
+        gauge(
+            "backbone_connectivity_state",
+            "Backbone boundary: connected, rejected, unreachable, misconfigured or unchecked.",
+            [({"state": st}, 1 if backbone.state == st else 0) for st in BACKBONE_STATES],
         )
     if deferred is not None:
         out.append(

@@ -57,6 +57,15 @@ class EndpointConfig(_Strict):
         return v
 
 
+def client_ssl_context(cfg: EndpointConfig) -> ssl.SSLContext:
+    """TLS client context for an endpoint: verified server, TLS 1.2+, optional client cert."""
+    ctx = ssl.create_default_context(cafile=cfg.ca_file)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if cfg.client_cert_file and cfg.client_key_file:
+        ctx.load_cert_chain(cfg.client_cert_file, cfg.client_key_file)
+    return ctx
+
+
 class ServiceError(Exception):
     """A call to a Crows Nest service did not succeed."""
 
@@ -93,12 +102,7 @@ class JsonHttpClient:
         return self._config.base_url
 
     def _ssl_context(self) -> ssl.SSLContext:
-        cfg = self._config
-        ctx = ssl.create_default_context(cafile=cfg.ca_file)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        if cfg.client_cert_file and cfg.client_key_file:
-            ctx.load_cert_chain(cfg.client_cert_file, cfg.client_key_file)
-        return ctx
+        return client_ssl_context(self._config)
 
     def post(self, path: str, body: Any, *, headers: dict[str, str] | None = None) -> JsonResponse:
         return self._request("POST", path, body, headers or {})

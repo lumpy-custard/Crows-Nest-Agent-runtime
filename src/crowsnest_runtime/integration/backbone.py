@@ -21,10 +21,11 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 from uuid import UUID, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..core.contracts import Event
 from ..core.ports import Clock, CredentialBroker, SystemClock
+from .connectivity import ConnectivityConfig, require_mutual_tls
 from .http import EndpointConfig, JsonHttpClient, ServiceError, raise_for_status
 
 log = logging.getLogger(__name__)
@@ -72,6 +73,18 @@ class BackboneConfig(_Strict):
     # Larger deliverables are replaced by a pointer to the runtime's stored result.
     max_payload_bytes: int = Field(default=256_000, ge=1_024, le=10_000_000)
     batch_size: int = Field(default=100, ge=1, le=1_000)
+    # false: publish nothing, neither events nor traces. Stage B (connectivity
+    # only, ADR-49) configures the endpoint for the connectivity check alone.
+    publish: bool = True
+    # The mutual-TLS connectivity check (ADR-49). Needs an https endpoint with a
+    # CA file and a client certificate.
+    connectivity: ConnectivityConfig | None = None
+
+    @model_validator(mode="after")
+    def _connectivity_needs_mutual_tls(self) -> BackboneConfig:
+        if self.connectivity is not None:
+            require_mutual_tls(self.endpoint)
+        return self
 
 
 class PublishState(Protocol):
