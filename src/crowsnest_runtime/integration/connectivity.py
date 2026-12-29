@@ -21,8 +21,8 @@ States:
 * ``connected``: mutual TLS completed and the server did not refuse us;
 * ``rejected``: TLS failed: the server's certificate or name is not trusted, or
   the server refused the runtime's certificate;
-* ``unreachable``: no TCP connection, a timeout, or a connection closed during
-  the handshake without a TLS alert;
+* ``unreachable``: no TCP connection, a timeout, a peer that is not a TLS
+  service, or a connection closed during the handshake without a TLS alert;
 * ``misconfigured``: the runtime's own CA file, certificate or key could not be
   loaded (for example, not rendered yet);
 * ``unchecked``: no probe has completed yet.
@@ -54,6 +54,22 @@ from pydantic import BaseModel, ConfigDict, Field
 from .http import EndpointConfig, client_ssl_context
 
 log = logging.getLogger(__name__)
+
+# OpenSSL reasons for a peer that does not speak TLS at all (an SSH banner, plain
+# HTTP): nothing to do with authentication.
+NOT_TLS = frozenset(
+    {"WRONG_VERSION_NUMBER", "HTTP_REQUEST", "UNKNOWN_PROTOCOL", "PACKET_LENGTH_TOO_LONG",
+     "RECORD_LAYER_FAILURE", "UNEXPECTED_RECORD", "WRONG_SSL_VERSION"}
+)  # fmt: skip
+
+
+def _not_tls(exc: ssl.SSLError) -> bool:
+    if exc.reason in NOT_TLS:
+        return True
+    # Some OpenSSL builds give no reason code, only the message.
+    text = str(exc).lower()
+    return any(r.lower().replace("_", " ") in text for r in NOT_TLS)
+
 
 State = Literal["connected", "rejected", "unreachable", "misconfigured", "unchecked"]
 
@@ -159,6 +175,8 @@ class BackboneConnectivity:
                 # between dropped us. That says nothing about authentication.
                 return "unreachable", "connection closed during the TLS handshake"
             except ssl.SSLError as exc:
+                if _not_tls(exc):
+                    return "unreachable", f"the peer is not a TLS service ({exc.reason or exc})"
                 return "rejected", f"TLS handshake refused: {exc.reason or exc}"
             except OSError as exc:  # includes timeouts
                 return "unreachable", f"TLS handshake failed: {type(exc).__name__}: {exc}"

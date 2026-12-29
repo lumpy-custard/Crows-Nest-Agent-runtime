@@ -139,6 +139,17 @@ class TLSServer:
                 if self.mode == "tcp":  # hold the connection, say nothing
                     self._stop.wait(10)
                     continue
+                if self.mode in ("ssh", "http"):  # not a TLS service at all
+                    try:
+                        conn.recv(65536)
+                        conn.sendall(
+                            b"SSH-2.0-OpenSSH_9.6\r\n"
+                            if self.mode == "ssh"
+                            else b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    except OSError:
+                        pass
+                    continue
                 if self.mode == "eof":  # read the ClientHello, then hang up
                     try:
                         conn.recv(65536)
@@ -285,6 +296,14 @@ def test_misconfigured_when_tls_material_is_missing_and_recovers_when_rendered(p
         shutil.copy(pki / "rogue-client.pem", d / "client.pem")
         shutil.copy(pki / "rogue-client.key", d / "client.key")
         assert check.probe().state == "rejected"
+
+
+@pytest.mark.parametrize("mode", ["ssh", "http"])
+def test_unreachable_when_the_peer_is_not_a_tls_service(pki, mode):
+    with TLSServer(pki, mode=mode) as server:
+        status = BackboneConnectivity(endpoint(pki, server.port), FAST).probe()
+        assert status.state == "unreachable", status.detail
+        assert "not a TLS service" in status.detail
 
 
 def test_connects_only_to_the_configured_address(pki):

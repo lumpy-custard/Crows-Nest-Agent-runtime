@@ -43,11 +43,13 @@ Constraints:
 The states are:
 - `connected`;
 - `rejected`: a TLS authentication failure on either side;
-- `unreachable`: no connection, a timeout, or a hang-up during the handshake without a TLS alert;
+- `unreachable`: no connection, a timeout, a peer that is not a TLS service, or a hang-up during the handshake without a TLS alert;
 - `misconfigured`: the runtime's own TLS material could not be loaded;
 - `unchecked`.
 
 Transitions are logged once, without paths or key material. The state is in `/ready`'s body (`backbone`) and in `/metrics` (`crowsnest_runtime_backbone_connectivity_state`).
+
+**What `connected` proves, and what it does not.** It proves the TCP path, the server's certificate and name, and that the boundary did not refuse the runtime's certificate within `settle_seconds`. It does **not** prove the boundary verified that certificate. A server that requests no client certificate, or refuses it after the settle window, also shows `connected`. In Stage B this grants and gates nothing. But "connected for 24 h" is not acceptance evidence on its own: the Stage B acceptance (B3 rehearsal, B5) also requires Backbone-side evidence that the runtime's certificate was verified (the boundary ingress's peer identity for the runtime's connections), and a negative test in which an untrusted certificate shows `rejected`.
 
 **The check never decides readiness.** `/ready` remains about the store and the worker daemon (ADR-48). The compose healthcheck probes `/ready`, and the infrastructure watchdog restarts an unhealthy container. A Backbone outage must therefore not make the runtime unhealthy (Stage B criterion B-7, #219).
 
@@ -58,7 +60,8 @@ Transitions are logged once, without paths or key material. The state is in `/re
 - It adds no database migration. Rolling back to Stage A means pinning 0.9.0 again, in the same revert as the firewall and the stage variable (S11).
 
 ## What the infrastructure must provide (Stage B roadmap phase B3)
-- The network, its egress restriction (only the boundary address, TCP 8443), and the evidence that nothing else is reachable from the container, including through Docker's embedded DNS resolver. That path has to be measured on the reference VM, not assumed.
+- The network, its egress restriction (only the boundary address, TCP 8443), and the evidence that nothing else is reachable from the container. **Docker's embedded DNS resolver is a hard B3 gate:** it must be measured from inside the container on the reference VM and shown blocked, since the runtime needs no DNS.
+- Backbone-side evidence that the runtime's certificate is verified, and a negative test with an untrusted certificate (see "What `connected` proves").
 - `RUNTIME_NETWORK`, `BACKBONE_ADDRESS` and `RUNTIME_SECRETS_DIR` in the compose environment.
 - Vault Agent templates for the three TLS files, owned by `agent-runtime`, mode 0600, in a directory that is not created by Docker.
 - The boundary firewall on `crowsnest-prod` admitting `crowsnest-runtime` (#211).

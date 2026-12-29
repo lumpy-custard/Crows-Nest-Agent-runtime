@@ -25,6 +25,22 @@ In production, the infrastructure repository installs the runtime from a release
     - The container is healthy when `/ready` answers, and `crowsnest-runtime status` shows no tasks.
 
   Moving to Stage B or later is a new reviewed runtime release and manifest pin, never an edit on the host.
+- **Stage B (Backbone connectivity only, 0.10.0, ADR-49).**
+    - Everything Stage A refuses is still refused: no agents, models, directors or credentials, `accept_tasks: false`, ceiling `read`. The intake listens on `127.0.0.1` only.
+    - The container joins one network, created and restricted by the infrastructure to the Backbone boundary (TCP 8443). `backbone.crowsnest.local` is pinned with `extra_hosts`. The Backbone CA, client certificate and key are rendered by Vault Agent into `RUNTIME_SECRETS_DIR`, mounted read-only at `/run/agent-runtime/secrets`. Without the network or the directory, compose refuses to start the container.
+    - Nothing is published (`publish: false`). The connectivity check sends no request.
+    - `/ready` reports `backbone` alongside `execution`; it **never** changes readiness:
+
+      | `backbone.state` | Meaning | Action |
+      |---|---|---|
+      | `connected` | TCP and mutual TLS completed, and the boundary did not refuse the certificate within `settle_seconds` | none. **Limitation:** this does not prove Backbone verified the certificate. A boundary that requests no certificate, or refuses it late, also shows `connected`. Stage B acceptance therefore needs Backbone-side evidence and a negative test (ADR-49) |
+      | `misconfigured` | the CA file, certificate or key could not be read | expected for minutes after the first deployment, until Vault Agent renders the files. If it persists, check the files in `RUNTIME_SECRETS_DIR` (present, readable by `agent-runtime`, mode 0600) and Vault Agent's log. The runtime picks them up at the next probe, with no restart |
+      | `rejected` | a TLS authentication failure: the boundary's certificate or name is not trusted, or the boundary refused the runtime's certificate | check certificate dates and the CA; check that the workload identity is enrolled in Backbone. Do not loosen verification |
+      | `unreachable` | no TCP connection, a timeout, a peer that is not a TLS service, or a hang-up during the handshake | check the boundary is up, the boundary firewall admits this host, and the host's egress restriction (infrastructure) |
+      | `unchecked` | the first probe has not finished | none |
+
+      Do not restart the runtime for a Backbone state: it re-checks every `probe_seconds` (60 s) and recovers on its own.
+    - Rolling back to Stage A is pinning release 0.9.0 again (no migration), in the infrastructure's single revert.
 - **Commands.** In the container: `docker compose -f deploy/compose.yaml exec runtime crowsnest-runtime <command> -c /srv/agent-runtime/config/runtime.yaml`.
 - **SELinux.** The container runs with `label=disable`, because a confined container cannot connect to the rootless socket. Its other restrictions remain (ADR-47; security register SEC-01). Never set SELinux to permissive on the host to work around anything.
 - **Readiness reflects the worker daemon (ADR-48).** `/ready` is 503 unless the store answers and the worker daemon is verified. Its body names the state:
