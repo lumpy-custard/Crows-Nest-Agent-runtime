@@ -4,8 +4,8 @@
 
 ### Documentation after the tag (main only, not in `v0.10.0`)
 - Security register:
-    - SEC-04 (open, a mandatory Stage B gate): the worker daemon gave its workers network access (ansible-infra-Crows-Nest#238; mitigation in #239).
-    - SEC-05 (residual, for decision): the Backbone client key is readable by the runtime's own uid.
+    - SEC-04: the worker daemon gave its workers network access (ansible-infra-Crows-Nest#238). It was a mandatory Stage B gate, and it closed on 2026-12-30: #239 was merged and converged in production.
+    - SEC-05: the Backbone client key is readable by the runtime's own uid. The owner accepted it on 2026-12-30 as a conditional residual risk, for connectivity-only Stage B. Independent Backbone authorisation of the runtime's identity is required, and workers' access to the runtime's credentials is a mandatory Stage C gate.
 - ADR-48: addendum, the worker daemon has no network.
 - ADR-49: status of the B3 and B4 conditions.
 

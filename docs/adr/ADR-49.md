@@ -76,9 +76,11 @@ Transitions are logged once, without paths or key material. The state is in `/re
 | DNS: the embedded resolver measured leaking from the host; `RUNTIME_DNS` sink; the guard checks the setting and the effect (`example.com` must not resolve, in every stage) | runtime 0.10.0, #237 | done in 0.10.0; guard in #237 |
 | The runtime alone on its network | #237 | prepared |
 | Backbone-side verified client certificate, and a negative test with an untrusted one | B3 rehearsal (synthetic Backbone) | rehearsed; production evidence at B5 |
-| The workers have no network (a new gate, SEC-04) | ansible-infra-Crows-Nest#238, #239 | prepared and rehearsed; under independent acceptance |
-| The three TLS files, `agent-runtime` 0600, in a directory not created by Docker | ansible-infra-Crows-Nest#240 (B4) | prepared, inert until Stage B and enrolment. A rotation script, not Vault Agent templates: the key is generated on the host and only a CSR goes to Vault, as for the other workloads. The files are replaced by atomic rename in a stable tmpfs directory, which the runtime re-reads |
+| The workers have no network (a new gate, SEC-04) | ansible-infra-Crows-Nest#238, #239 | **done**: #239 merged (70934e4) and converged on crowsnest-runtime, 2026-12-30; SEC-04 closed |
+| The three TLS files, `agent-runtime` 0600, in a directory not created by Docker | ansible-infra-Crows-Nest#240 (B4) | prepared, independently accepted at f486727, not merged; inert until Stage B and enrolment. A rotation script, not Vault Agent templates: the key is generated on the host and only a CSR goes to Vault, as for the other workloads. The files are replaced by atomic rename in a stable tmpfs directory, which the runtime re-reads |
 | Workload enrolment (Vault role, the manifest's workload status) | owner, B4 | pending |
+| The key is readable by the runtime's own uid (SEC-05) | owner | **accepted conditionally for connectivity-only Stage B, 2026-12-30**: needs independent Backbone authorisation of the runtime's identity before activation; workers' access to the runtime's credentials is a mandatory Stage C gate |
+| Independent Backbone authorisation of `spiffe://crowsnest.local/service/agent-runtime` (SEC-05 condition 1) | Backbone owner | pending; required before activation |
 | The boundary firewall admits crowsnest-runtime | the activation commit | held back (#211 is not to be merged; the allow-list change is kept separately) |
 
 ## Consequences

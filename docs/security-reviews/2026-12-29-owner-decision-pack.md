@@ -1,4 +1,4 @@
-# SEC-01, SEC-02, SEC-03: recommendations, residual risks and proposed owner decisions
+# SEC-01, SEC-02, SEC-03 (and SEC-05): recommendations, residual risks and proposed owner decisions
 
 **Date:** 2026-12-29. **Status: decided by the platform owner on 2026-12-30** (see "Decisions recorded" directly below). The proposals that follow are kept as the reasoning behind them.
 
@@ -84,6 +84,12 @@ The Backbone transport of Stage B is authenticated separately, in both direction
 
 ---
 
+## SEC-05: decision recorded, 2026-12-30
+
+| Entry | Decision | Scope and limits |
+|---|---|---|
+| SEC-05 | **Conditional residual-risk acceptance for connectivity-only Stage B** (platform owner, 2026-12-30). The residual: the runtime's Backbone client key (ADR-49, ansible-infra-Crows-Nest#240) is a file of the runtime's own uid, and root in a rootless worker is that uid | Conditions: (1) **independent Backbone authorisation**: the Backbone authorises the runtime's client identity (`spiffe://crowsnest.local/service/agent-runtime`) by its own decision and policy, scoped to connectivity, before activation. A certificate from the workload PKI is authentication, not authorisation; (2) admission closed, so no worker runs; (3) SEC-04 closed and worker isolation verified on every reconcile. Lapses if any condition fails. **Does not extend to Stage C or to any live task execution.** **Mandatory Stage C security gate: workers have no access to the runtime's credentials**, shown by test. |
+
 ## Cross-cutting
 
 | Item | Proposed decision |
@@ -98,3 +104,4 @@ The Backbone transport of Stage B is authenticated separately, in both direction
 3. SEC-03 re-review.
 4. A reviewed Stage C policy in the infra stage guards (`vars/stage_policies.yml`). Until it exists, a host set to stage C fails every run.
 5. The watchdog Engine API change merged and verified in production.
+6. Workers have no access to the runtime's credentials (SEC-05): **mandatory** (owner, 2026-12-30). Shown by test before Stage C.
