@@ -33,8 +33,11 @@ registry: {source: files}
 execution:
   backend: docker
   daemon: rootless
-  # The worker image of this release, built by the infrastructure on the rootless
-  # daemon with this exact tag (never :latest, which another build could replace).
+  # The worker image of this release, present in the rootless daemon with this
+  # exact tag (never :latest, which another build could replace). The
+  # infrastructure supplies it: built on the rootless daemon today; built by the
+  # rootful daemon without network and loaded, once ansible-infra-Crows-Nest#239
+  # (the worker daemon has no network) is merged.
   image: crowsnest-runtime-worker:0.10.0
   workspace_root: /var/lib/crowsnest/services/agent-runtime/var/workspaces
   command_timeout_seconds: 60
