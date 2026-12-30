@@ -105,3 +105,14 @@ The Backbone transport of Stage B is authenticated separately, in both direction
 4. A reviewed Stage C policy in the infra stage guards (`vars/stage_policies.yml`). Until it exists, a host set to stage C fails every run.
 5. The watchdog Engine API change merged and verified in production.
 6. Workers have no access to the runtime's credentials (SEC-05): **mandatory** (owner, 2026-12-30). Shown by test before Stage C.
+7. Per-workload route authorisation at the Backbone boundary (SEC-06): a Backbone dependency. Until it exists, the runtime keeps its non-routable Stage B connectivity identity.
+8. Infra #231 (worker SELinux confinement, item 1, and the SEC-01 Option B decision, item 2) and worker credential isolation (item 6) stay **mandatory** (owner, 2026-12-30).
+
+## SEC-05 condition 1 and SEC-06 (prepared 2026-12-30, for the owner's decision)
+SEC-05 condition 1 asks that holding a workload-PKI certificate grant nothing the Backbone has not separately authorised. In Backbone ac11465, that holds for the runtime only because of its identity (SEC-06):
+- **The identity.** Its Stage B certificate carries a non-routable identity, which the PKI role restricts it to, so the boundary refuses every route. The only thing it can do is complete a handshake.
+- **The authorisation.** Infra #242 records the authorisation as governed data: `workloads.agent-runtime` enrolled, exactly that identity, mTLS required, no Vault role, and no Broker principal, route or event permission.
+- **What the Backbone enforces.** It does not authorise routes per workload, so the effective scope is enforced by the ingress's identity pattern, not by a Backbone policy decision.
+
+The owner decides whether this meets condition 1 for connectivity-only Stage B.
+
