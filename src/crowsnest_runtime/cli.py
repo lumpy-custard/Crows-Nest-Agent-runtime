@@ -135,6 +135,23 @@ def _integration_problems(cfg: Any) -> list[str]:
                 f"note: intake listens on {integ.intake.host}; restrict it to the Backbone "
                 "delivery network"
             )
+    if integ.backbone is not None and not integ.backbone.publish:
+        _out(
+            "note: integration.backbone.publish is off: Backbone connectivity only, "
+            "nothing is published (ADR-49)"
+        )
+    if integ.backbone is not None and integ.backbone.connectivity is not None:
+        ep = integ.backbone.endpoint
+        missing = [
+            f
+            for f in (ep.ca_file, ep.client_cert_file, ep.client_key_file)
+            if not os.access(f, os.R_OK)
+        ]
+        if missing:
+            _out(
+                f"note: {len(missing)} Backbone TLS file(s) not readable here; the connectivity "
+                "check reports 'misconfigured' until they are rendered"
+            )
     caps = integ.capabilities
     if caps is not None and caps.tools and caps.broker is None:
         _out("note: no Broker configured; capability calls are not Broker-authorised")
@@ -415,11 +432,17 @@ def cmd_answer(args: argparse.Namespace) -> int:
     return _control(args, answer)
 
 
+def _publishes(cfg: Any) -> bool:
+    """True when the configuration publishes to Backbone (not just checks connectivity)."""
+    backbone = cfg.runtime.integration.backbone
+    return backbone is not None and backbone.publish
+
+
 def _integration_parts(cfg: Any, store: Any):
     """Publisher and delivery handler for the configured integration (or None)."""
     integ = cfg.runtime.integration
     publisher = handler = None
-    if integ.backbone is not None:
+    if _publishes(cfg):
         from .integration.backbone import BackbonePublisher
 
         publisher = BackbonePublisher(integ.backbone, store, broker=cfg.build_credential_broker())
@@ -553,7 +576,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
             events_before=before(ret.events_days),
             tasks_before=before(ret.tasks_days),
             inbox_before=before(ret.inbox_days),
-            publishing=cfg.runtime.integration.backbone is not None,
+            publishing=_publishes(cfg),
             apply=args.apply,
         )
     finally:
@@ -638,7 +661,9 @@ def cmd_publish(args: argparse.Namespace) -> int:
     try:
         publisher, _ = _integration_parts(cfg, store)
         if publisher is None:
-            raise ConfigError("integration.backbone is not configured")
+            raise ConfigError(
+                "integration.backbone is not configured to publish (missing, or publish: false)"
+            )
         count = publisher.flush()
         failures = store.publish_failures(publisher.CURSOR)
     finally:
@@ -695,6 +720,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if handler is not None:
             handler.set_execution(health.status)
 
+    # ADR-49: the Backbone connectivity check. Reported, never a readiness gate.
+    backbone_check = None
+    backbone_cfg = cfg.runtime.integration.backbone
+    if backbone_cfg is not None and backbone_cfg.connectivity is not None:
+        from .integration.connectivity import BackboneConnectivity
+
+        backbone_check = BackboneConnectivity(backbone_cfg.endpoint, backbone_cfg.connectivity)
+
     process_metrics = ProcessMetrics()
     intake = None
     if handler is not None:
@@ -711,6 +744,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 status = health.status()
                 details["execution"] = status.as_dict()
                 ok = ok and status.available
+            if backbone_check is not None:
+                # Reported only: a Backbone outage does not make the runtime unready.
+                details["backbone"] = backbone_check.status().as_dict()
             return ok, details
 
         intake = make_server(
@@ -722,6 +758,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 process_metrics,
                 execution=health.status() if health is not None else None,
                 deferred=sum(s.deferred for s in services),
+                backbone=backbone_check.status() if backbone_check is not None else None,
             ),
         )
     server = RuntimeServer(
@@ -755,9 +792,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         health.start()
         first = health.status()
         execution = f"execution {first.state}"
+    connectivity = ""
+    if backbone_check is not None:
+        backbone_check.start()
+        connectivity = f", backbone {backbone_check.status().state} ({backbone_check.endpoint})"
     _err(
         f"serving: {args.workers} worker(s), {where}, "
-        f"backbone publishing {'on' if publisher else 'off'}, {execution}"
+        f"backbone publishing {'on' if publisher else 'off'}{connectivity}, {execution}"
     )
     server.start()
     try:
@@ -767,6 +808,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     finally:
         if health is not None:
             health.stop()
+        if backbone_check is not None:
+            backbone_check.stop()
         store.close()
     return 0
 

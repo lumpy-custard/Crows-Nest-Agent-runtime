@@ -1,18 +1,24 @@
-# Production configuration, Stage A: installed, not activated (ADR-47).
+# Production configuration, Stage B: Backbone connectivity only (ADR-49).
 #
 # Deployed by ansible-infra-Crows-Nest from the pinned release, mounted read-only
 # at /srv/agent-runtime/config. Paths are absolute host paths: workers are started
 # by the runtime user's rootless Docker daemon, which bind-mounts by host path, so
 # the state directory has the same path inside the runtime container and on the host.
 #
-# Stage A grants nothing:
+# Stage B adds exactly one thing to Stage A: the runtime checks that it can reach
+# the Backbone boundary over mutual TLS (integration.backbone.connectivity). It
+# still grants nothing:
 #   - no agent definitions (agents/ is empty), so no task could run;
-#   - the intake refuses every new task (accept_tasks: false) and maps no director;
-#   - no Backbone publisher, no Broker or Librarian capabilities, no credentials;
+#   - the intake refuses every new task (accept_tasks: false), maps no director
+#     and listens on loopback only: nothing on the network can reach it;
+#   - Backbone publishing is off (publish: false): no event, no trace;
+#   - no Broker or Librarian capabilities, no credentials (credentials: {}); the
+#     Backbone CA, client certificate and key are files rendered by Vault Agent
+#     on the host and mounted read-only, referenced by path;
 #   - no model endpoint;
 #   - policy ceiling `read`: no side effects even if something were admitted.
-# Activation (Stage B onwards) is a new reviewed release of this file, not an
-# operational toggle.
+# Task admission is Stage C: a new reviewed release of this file, not an
+# operational toggle. Rolling back to Stage A means pinning release 0.9.0 again.
 schema_version: 1
 
 policy:
@@ -29,7 +35,7 @@ execution:
   daemon: rootless
   # The worker image of this release, built by the infrastructure on the rootless
   # daemon with this exact tag (never :latest, which another build could replace).
-  image: crowsnest-runtime-worker:0.9.0
+  image: crowsnest-runtime-worker:0.10.0
   workspace_root: /var/lib/crowsnest/services/agent-runtime/var/workspaces
   command_timeout_seconds: 60
   max_output_chars: 20000
@@ -55,10 +61,23 @@ service:
 
 integration:
   human_requests: false
-  # Health, readiness and metrics only. The container joins no shared network,
-  # so nothing outside it can reach this port.
+  # Connectivity only (ADR-49). The endpoint is the Backbone boundary's TLS name,
+  # pinned by the infrastructure to its approved address (extra_hosts in
+  # deploy/compose.yaml); the boundary requires a client certificate. The check
+  # sends no request. Its result is in /ready and /metrics and never gates
+  # readiness.
+  backbone:
+    endpoint:
+      base_url: https://backbone.crowsnest.local:8443
+      ca_file: /run/agent-runtime/secrets/backbone-ca.pem
+      client_cert_file: /run/agent-runtime/secrets/backbone-client.pem
+      client_key_file: /run/agent-runtime/secrets/backbone-client.key
+    publish: false
+    connectivity: {probe_seconds: 60, timeout_seconds: 5, settle_seconds: 2}
+  # Health, readiness and metrics only, on loopback: the compose healthcheck runs
+  # inside the container, and nothing on the Stage B network can reach the port.
   intake:
-    host: 0.0.0.0
+    host: 127.0.0.1
     port: 8090
     directors: {}
     accept_tasks: false

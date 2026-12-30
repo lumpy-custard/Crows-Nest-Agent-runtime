@@ -55,8 +55,8 @@ A person other than the author approves the release notes. They confirm:
    - `/ready` returns 200;
    - `crowsnest-runtime status` exits 0;
    - the log shows `serving:` with the expected workers and intake;
-   - one synthetic task completes end to end (submit from the director's test path, or `crowsnest-runtime submit` with a synthetic contract);
-   - `publish_lag_events` returns to 0.
+   - **from Stage C (admission open):** one synthetic task completes end to end (submit from the director's test path, or `crowsnest-runtime submit` with a synthetic contract), and `publish_lag_events` returns to 0;
+   - **in Stages A and B (admission closed),** neither is possible. Instead, `crowsnest-runtime status` shows no tasks, a delivery is refused (`accept_tasks: false`), and, in Stage B, `/ready` shows `backbone.state` `connected` (RUNBOOK section 0, with its limitation).
 6. Watch the alerts in [RUNBOOK.md](RUNBOOK.md) for one hour.
 
 ## Rollback
@@ -72,4 +72,4 @@ Roll back when verification fails, or when an SLO is breached because of the rel
 4. Verify as in deploy step 5, and record the rollback and its cause in the changelog.
 
 ## Emergency stop
-Stop the runtime: `systemctl stop agent-runtime` or `docker compose stop`. On the production host, first create `/etc/crowsnest/agent-runtime-watchdog.hold` and stop `crowsnest-ansible-pull.timer` and `.path`. Otherwise the infrastructure watchdog (ADR-48) and ansible-pull start the runtime again (see ansible-infra `docs/production-hosts.md`). Nothing is lost. Queued and paused tasks wait in the database, and Backbone holds and retries deliveries. To stop new work only, unbind the intake (`RUNTIME_INTAKE_BIND=127.0.0.1`) and restart.
+Stop the runtime: `systemctl stop agent-runtime` or `docker compose stop`. On the production host, first create `/etc/crowsnest/agent-runtime-watchdog.hold` and stop `crowsnest-ansible-pull.timer` and `.path`. Otherwise the infrastructure watchdog (ADR-48) and ansible-pull start the runtime again (see ansible-infra `docs/production-hosts.md`). Nothing is lost. Queued and paused tasks wait in the database, and Backbone holds and retries deliveries. To stop new work only, release a configuration with `integration.intake.accept_tasks: false` (in Stages A and B it already is). There is no environment switch for this.

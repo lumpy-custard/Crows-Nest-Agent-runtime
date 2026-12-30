@@ -21,18 +21,32 @@
 # The state directory has the same path inside this container and on the host,
 # because the rootless daemon bind-mounts task workspaces by host path.
 #
+# Stage B (ADR-49): the container joins ONE network that the infrastructure
+# creates and restricts to the Backbone boundary (TCP 8443 at one address). The
+# network is external: compose never creates it, so a host without the reviewed
+# network refuses to start this container. The Backbone name is pinned to its
+# approved address with extra_hosts; no DNS name is needed. The Backbone TLS
+# material is a directory rendered by Vault Agent, mounted read-only and never
+# created by Docker.
+#
 # Required environment (from the compose wrapper's env file):
 #   RUNTIME_UID, RUNTIME_GID     the agent-runtime system user owning the state dir
 #   RUNTIME_DOCKER_SOCKET_DIR    the directory holding that user's rootless daemon
 #                                socket, named docker.sock, e.g.
 #                                /run/user/<uid>/crowsnest-docker
+#   RUNTIME_NETWORK              the approved Stage B network (created by the infra)
+#   BACKBONE_ADDRESS             the Backbone boundary's approved IP address
+#   RUNTIME_SECRETS_DIR          the directory holding backbone-ca.pem,
+#                                backbone-client.pem and backbone-client.key
+#   RUNTIME_DNS                  a resolver address that answers nothing (a sink
+#                                in the Stage B subnet, reviewed by the infra)
 name: agent-runtime
 services:
   runtime:
     build:
       context: ..
       dockerfile: docker/runtime.Dockerfile
-    image: crowsnest-agent-runtime:0.9.0
+    image: crowsnest-agent-runtime:0.10.0
     user: "${RUNTIME_UID:?RUNTIME_UID is required}:${RUNTIME_GID:?RUNTIME_GID is required}"
     read_only: true
     cap_drop: [ALL]
@@ -65,11 +79,25 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    # No published ports and no network at all in Stage A: nothing outside this
-    # container can reach the intake, and the runtime has no egress. The worker
-    # daemon is reached over its Unix socket and the healthcheck over loopback.
-    # Backbone delivery adds a network at activation, in a reviewed release.
-    network_mode: none
+      - type: bind
+        source: ${RUNTIME_SECRETS_DIR:?RUNTIME_SECRETS_DIR is required}
+        target: /run/agent-runtime/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    # No published ports. One network, restricted by the infrastructure to the
+    # Backbone boundary; the intake listens on loopback only. The worker daemon is
+    # reached over its Unix socket and the healthcheck over loopback.
+    networks: [backbone]
+    extra_hosts:
+      - "backbone.crowsnest.local:${BACKBONE_ADDRESS:?BACKBONE_ADDRESS is required}"
+    # No DNS. Docker's embedded resolver (127.0.0.11) would otherwise forward
+    # external names to the host's resolvers FROM THE HOST, past the network's
+    # egress restriction: measured on the reference VM (B3). The runtime needs
+    # no name but backbone.crowsnest.local (extra_hosts), so the resolver is
+    # pointed at a sink address that never answers.
+    dns:
+      - "${RUNTIME_DNS:?RUNTIME_DNS is required}"
     healthcheck:
       test:
         - CMD
@@ -83,3 +111,8 @@ services:
     logging:
       driver: json-file
       options: {max-size: "20m", max-file: "5"}
+
+networks:
+  backbone:
+    external: true
+    name: ${RUNTIME_NETWORK:?RUNTIME_NETWORK is required}
