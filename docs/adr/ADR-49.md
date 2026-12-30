@@ -69,6 +69,18 @@ Transitions are logged once, without paths or key material. The state is in `/re
 - The Stage B policy of the SB-1 stage guards naming the network, and asserting this release's Backbone block: mutual TLS, `publish: false`, the approved endpoint, files under `/run/agent-runtime/secrets`, and no bearer credential.
 - The governed workload enrolment of the runtime's client certificate, a decision for the owner (roadmap B4).
 
+## Status of the B3 and B4 conditions (2026-12-30)
+| Condition | Where | State |
+|---|---|---|
+| Network, egress restriction (only the boundary on TCP 8443), retire on rollback | ansible-infra-Crows-Nest#237 | prepared; independently accepted; not merged |
+| DNS: the embedded resolver measured leaking from the host; `RUNTIME_DNS` sink; the guard checks the setting and the effect (`example.com` must not resolve, in every stage) | runtime 0.10.0, #237 | done in 0.10.0; guard in #237 |
+| The runtime alone on its network | #237 | prepared |
+| Backbone-side verified client certificate, and a negative test with an untrusted one | B3 rehearsal (synthetic Backbone) | rehearsed; production evidence at B5 |
+| The workers have no network (a new gate, SEC-04) | ansible-infra-Crows-Nest#238, #239 | prepared and rehearsed; under independent acceptance |
+| The three TLS files, `agent-runtime` 0600, in a directory not created by Docker | ansible-infra-Crows-Nest#240 (B4) | prepared, inert until Stage B and enrolment. A rotation script, not Vault Agent templates: the key is generated on the host and only a CSR goes to Vault, as for the other workloads. The files are replaced by atomic rename in a stable tmpfs directory, which the runtime re-reads |
+| Workload enrolment (Vault role, the manifest's workload status) | owner, B4 | pending |
+| The boundary firewall admits crowsnest-runtime | the activation commit | held back (#211 is not to be merged; the allow-list change is kept separately) |
+
 ## Consequences
 - Stage B adds one outbound path and no inbound one. The intake keeps refusing every task, as in Stage A.
 - The runtime container is not SELinux-confined (SEC-01, correction F0). It now has a network. The SB-1 network guards check, on every reconciliation, that it reaches the boundary and nothing that is controlled, as SEC-01's conditional acceptance requires.

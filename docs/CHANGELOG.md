@@ -1,6 +1,13 @@
 # Changelog
 
-## [0.10.0] — Release candidate (dated and tagged when approved; docs/RELEASE.md) — Stage B: Backbone connectivity only
+## [0.10.0] — 2026-12-30 (tag `v0.10.0` → f44a35e) — Stage B: Backbone connectivity only
+
+### Documentation after the tag (main only, not in `v0.10.0`)
+- Security register:
+    - SEC-04 (open, a mandatory Stage B gate): the worker daemon gave its workers network access (ansible-infra-Crows-Nest#238; mitigation in #239).
+    - SEC-05 (residual, for decision): the Backbone client key is readable by the runtime's own uid.
+- ADR-48: addendum, the worker daemon has no network.
+- ADR-49: status of the B3 and B4 conditions.
 
 Stage B roadmap phase B2 (ADR-49). Production goes from Stage A to Stage B only when the infrastructure's promotion PR pins this release and is merged, with the platform owner's explicit approval. Admission stays closed: no agent, model, director or credential, and the intake refuses every task.
 
