@@ -14,6 +14,7 @@
     - SEC-06 is a platform security issue and a mandatory Stage C prerequisite. Its scope includes event publication and job claims, which over mTLS get a fixed permission set. A per-workload authorisation design for the Backbone owners is in `docs/security-reviews/2026-12-31-sec-06-model-authorisation-design.md`.
     - SEC-07 (new): the Stage B egress restriction is not continuously fail-closed (a 25–40 ms restore window). An independent tc default-deny layer was investigated and rehearsed; it is proposed for ansible-infra-Crows-Nest#237. Docker recovery after `nft flush ruleset` stays operator-controlled.
     - SEC-05: the signer AppRole is bound to 192.168.45.53/32, the runtime host's address after its VLAN 45 move.
+- 2027-01-01: `crowsnest-prod` moved to 192.168.45.36 (ansible-infra-Crows-Nest#246). ADR-47 and the Crow's Nest example configuration name the new address.
 - ADR-49: status of the B3 and B4 conditions.
 
 Stage B roadmap phase B2 (ADR-49). Production goes from Stage A to Stage B only when the infrastructure's promotion PR pins this release and is merged, with the platform owner's explicit approval. Admission stays closed: no agent, model, director or credential, and the intake refuses every task.
