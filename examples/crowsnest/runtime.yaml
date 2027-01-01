@@ -35,7 +35,7 @@ integration:
   # Milestones, results, escalations and traces go to Backbone.
   backbone:
     endpoint:
-      base_url: https://192.168.1.36:8443
+      base_url: https://192.168.45.36:8443
       server_hostname: backbone.crowsnest.local
       ca_file: /run/secrets/crowsnest/workload-ca.pem
       client_cert_file: /run/secrets/crowsnest/agent-runtime.crt

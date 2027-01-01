@@ -62,6 +62,13 @@ The runtime never re-runs it on a new worker. An interrupted *check* is differen
 - The infrastructure must create the socket directory, start the daemon with `-H unix://%t/crowsnest-docker/docker.sock`, and supply `RUNTIME_DOCKER_SOCKET_DIR` in place of `RUNTIME_DOCKER_SOCKET`. A release with this ADR does not deploy on the old infrastructure: compose refuses the missing variable.
 - Each failing command now costs one more `docker inspect`, and every command one more before it is sent. That is a few milliseconds against a 60 s command budget.
 
+## Addendum, 2026-12-30: the worker daemon has no network (ansible-infra-Crows-Nest#238, #239)
+`WorkerSpec` fixes `network: none` for every worker. But the daemon itself had a network: `slirp4netns`, and in rootless Docker's default detach-netns mode, `dockerd` and any `--network host` container sit in the host's network namespace. The runtime holds the socket, so a compromised runtime could start a networked worker (SEC-04). The infrastructure closes this with two layers:
+- **Structural:** the rootless daemon runs rootlesskit `--net=none`, with no port driver, no detached netns and no extra flags.
+- **Independent:** a root-owned nft rule drops all IP output of the runtime's uid and its subordinate ids. The rule does not depend on the daemon's configuration, which the runtime's own uid can rewrite.
+
+The daemon therefore never pulls or builds. The infrastructure builds the worker image on the rootful daemon and loads it into the worker daemon. The runtime is unchanged: it never pulled or built. The runtime container's own Backbone connectivity (ADR-49) goes through the rootful daemon's bridge as forwarded traffic, and the rule does not touch it.
+
 ## Evidence
 - Unit tests: `tests/test_daemon_lifecycle.py`.
     - Readiness transitions, including a stale verdict.

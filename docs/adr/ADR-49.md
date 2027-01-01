@@ -69,6 +69,22 @@ Transitions are logged once, without paths or key material. The state is in `/re
 - The Stage B policy of the SB-1 stage guards naming the network, and asserting this release's Backbone block: mutual TLS, `publish: false`, the approved endpoint, files under `/run/agent-runtime/secrets`, and no bearer credential.
 - The governed workload enrolment of the runtime's client certificate, a decision for the owner (roadmap B4).
 
+## Status of the B3 and B4 conditions (2026-12-30)
+| Condition | Where | State |
+|---|---|---|
+| Network, egress restriction (only the boundary on TCP 8443), retire on rollback; a guard restores a lost or altered table and holds the bridge down meanwhile (F-2) | ansible-infra-Crows-Nest#237 | prepared; re-acceptance at the final SHA pending; not merged |
+| DNS: the embedded resolver measured leaking from the host; `RUNTIME_DNS` sink; the guard checks the setting and the effect (`example.com` must not resolve, in every stage) | runtime 0.10.0, #237 | done in 0.10.0; guard in #237 |
+| The runtime alone on its network | #237 | prepared |
+| Backbone-side verified client certificate, and a negative test with an untrusted one | B3 rehearsal (synthetic Backbone) | rehearsed; production evidence at B5 |
+| The workers have no network (a new gate, SEC-04) | ansible-infra-Crows-Nest#238, #239 | **done**: #239 merged (70934e4) and converged on crowsnest-runtime, 2026-12-30; SEC-04 closed |
+| The three TLS files, `agent-runtime` 0600, in a directory not created by Docker | ansible-infra-Crows-Nest#240 (B4) | prepared (identity changed to the connectivity identity; re-acceptance at the final SHA pending), not merged; inert until Stage B and enrolment. A rotation script, not Vault Agent templates: the key is generated on the host and only a CSR goes to Vault, as for the other workloads. The files are replaced by atomic rename in a stable tmpfs directory, which the runtime re-reads |
+| Workload enrolment (Vault role, the manifest's workload status) | owner, B4 | pending |
+| The key is readable by the runtime's own uid (SEC-05) | owner | **accepted conditionally for connectivity-only Stage B, 2026-12-30**: needs independent Backbone authorisation of the runtime's identity before activation; workers' access to the runtime's credentials is a mandatory Stage C gate |
+| Independent Backbone authorisation (SEC-05 condition 1) of the Stage B connectivity identity `spiffe://crowsnest.local/stage-b-connectivity/agent-runtime` | ansible-infra-Crows-Nest#242 (activation step P2) | prepared as a draft PR, not merged. In Backbone ac11465 the registry gates no route, and the boundary routes any `agent`/`service` identity, so the identity is deliberately non-routable (SEC-06) |
+| The egress restriction's restore window (SEC-07): one default-deny layer was not continuously fail-closed. A second, independent tc default-deny layer, owned and restored by the egress guard, was implemented and rehearsed on the VM (2027-01-01: 0 forbidden connects under single-layer loss, flush, reload and reboot) | ansible-infra-Crows-Nest#237 (1ebba43, not merged) | **independent acceptance, then the owner's acceptance, before activation**; until then it is not described as continuously fail-closed |
+| The Stage B identity reaches no model, Broker operation, capability, event or task route (re-verified 2026-12-31 against Backbone c26b8da: 23 × 401, 0 upstream contacts) | SEC-06 | verified; SEC-06 itself stays a mandatory Stage C prerequisite |
+| The boundary firewall admits crowsnest-runtime | activation step P4 | held back; one host per step (P1 runtime Stage B with the boundary closed, P2 authorisation, P3 runtime `either`, P4 boundary, P5 runtime `open`), enforced in CI by the infra activation checker (#237) |
+
 ## Consequences
 - Stage B adds one outbound path and no inbound one. The intake keeps refusing every task, as in Stage A.
 - The runtime container is not SELinux-confined (SEC-01, correction F0). It now has a network. The SB-1 network guards check, on every reconciliation, that it reaches the boundary and nothing that is controlled, as SEC-01's conditional acceptance requires.

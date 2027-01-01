@@ -1,6 +1,23 @@
 # Changelog
 
-## [0.10.0] — Release candidate (dated and tagged when approved; docs/RELEASE.md) — Stage B: Backbone connectivity only
+## [0.10.0] — 2026-12-30 (tag `v0.10.0` → f44a35e) — Stage B: Backbone connectivity only
+
+### Documentation after the tag (main only, not in `v0.10.0`)
+- Security register:
+    - SEC-04: the worker daemon gave its workers network access (ansible-infra-Crows-Nest#238). It was a mandatory Stage B gate, and it closed on 2026-12-30: #239 was merged and converged in production.
+    - SEC-05: the Backbone client key is readable by the runtime's own uid. The owner accepted it on 2026-12-30 as a conditional residual risk, for connectivity-only Stage B. Independent Backbone authorisation of the runtime's identity is required, and workers' access to the runtime's credentials is a mandatory Stage C gate.
+- ADR-48: addendum, the worker daemon has no network.
+- SEC-06 (new): the Backbone boundary does not authorise routes per workload (Backbone ac11465). The Stage B mitigation is a non-routable connectivity identity for the runtime. Per-workload route authorisation is a Backbone dependency and a Stage C gate.
+- SEC-05: the key's identity is now the Stage B connectivity identity. Condition 1 is assessed in the decision pack.
+- Stage C prerequisites: #231 and worker credential isolation stay mandatory; SEC-06 is added.
+- 2026-12-31, owner decisions recorded:
+    - SEC-06 is a platform security issue and a mandatory Stage C prerequisite. Its scope includes event publication and job claims, which over mTLS get a fixed permission set. A per-workload authorisation design for the Backbone owners is in `docs/security-reviews/2026-12-31-sec-06-model-authorisation-design.md`.
+    - SEC-07 (new): the Stage B egress restriction is not continuously fail-closed (a 25–40 ms restore window). An independent tc default-deny layer was investigated and rehearsed; it is proposed for ansible-infra-Crows-Nest#237. Docker recovery after `nft flush ruleset` stays operator-controlled.
+    - SEC-05: the signer AppRole is bound to 192.168.45.53/32, the runtime host's address after its VLAN 45 move.
+- 2027-01-01: `crowsnest-prod` moved to 192.168.45.36 (ansible-infra-Crows-Nest#246). ADR-47 and the Crow's Nest example configuration name the new address.
+- ADR-49: status of the B3 and B4 conditions.
+- 2027-01-01, final VLAN 45 configuration: crowsnest-prod 192.168.45.36, crowsnest-runtime 192.168.45.53, Penny 192.168.45.23. The infrastructure's activation checker now refuses a change to either host's address after P0 and any disagreement between crowsnest-prod's Backbone address settings (ansible-infra-Crows-Nest#237).
+- SEC-07: implemented, pending acceptance. A second, independent default-deny layer (tc on the Stage B bridge), owned and restored by the egress guard, is in ansible-infra-Crows-Nest#237 (1ebba43). In the VM rehearsal, single-layer loss, `nft flush ruleset`, a firewalld reload and a reboot gave 0 forbidden connects. SEC-07 stays open until independent and owner acceptance; until then the egress restriction is not described as continuously fail-closed.
 
 Stage B roadmap phase B2 (ADR-49). Production goes from Stage A to Stage B only when the infrastructure's promotion PR pins this release and is merged, with the platform owner's explicit approval. Admission stays closed: no agent, model, director or credential, and the intake refuses every task.
 

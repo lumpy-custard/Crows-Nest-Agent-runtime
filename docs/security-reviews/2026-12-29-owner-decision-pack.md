@@ -1,4 +1,4 @@
-# SEC-01, SEC-02, SEC-03: recommendations, residual risks and proposed owner decisions
+# SEC-01, SEC-02, SEC-03 (and SEC-05): recommendations, residual risks and proposed owner decisions
 
 **Date:** 2026-12-29. **Status: decided by the platform owner on 2026-12-30** (see "Decisions recorded" directly below). The proposals that follow are kept as the reasoning behind them.
 
@@ -84,6 +84,12 @@ The Backbone transport of Stage B is authenticated separately, in both direction
 
 ---
 
+## SEC-05: decision recorded, 2026-12-30
+
+| Entry | Decision | Scope and limits |
+|---|---|---|
+| SEC-05 | **Conditional residual-risk acceptance for connectivity-only Stage B** (platform owner, 2026-12-30). The residual: the runtime's Backbone client key (ADR-49, ansible-infra-Crows-Nest#240) is a file of the runtime's own uid, and root in a rootless worker is that uid | Conditions: (1) **independent Backbone authorisation**: the Backbone authorises the runtime's client identity (`spiffe://crowsnest.local/service/agent-runtime`) by its own decision and policy, scoped to connectivity, before activation. A certificate from the workload PKI is authentication, not authorisation; (2) admission closed, so no worker runs; (3) SEC-04 closed and worker isolation verified on every reconcile. Lapses if any condition fails. **Does not extend to Stage C or to any live task execution.** **Mandatory Stage C security gate: workers have no access to the runtime's credentials**, shown by test. |
+
 ## Cross-cutting
 
 | Item | Proposed decision |
@@ -98,3 +104,15 @@ The Backbone transport of Stage B is authenticated separately, in both direction
 3. SEC-03 re-review.
 4. A reviewed Stage C policy in the infra stage guards (`vars/stage_policies.yml`). Until it exists, a host set to stage C fails every run.
 5. The watchdog Engine API change merged and verified in production.
+6. Workers have no access to the runtime's credentials (SEC-05): **mandatory** (owner, 2026-12-30). Shown by test before Stage C.
+7. Per-workload route authorisation at the Backbone boundary (SEC-06): a Backbone dependency. Until it exists, the runtime keeps its non-routable Stage B connectivity identity.
+8. Infra #231 (worker SELinux confinement, item 1, and the SEC-01 Option B decision, item 2) and worker credential isolation (item 6) stay **mandatory** (owner, 2026-12-30).
+
+## SEC-05 condition 1 and SEC-06 (prepared 2026-12-30, for the owner's decision)
+SEC-05 condition 1 asks that holding a workload-PKI certificate grant nothing the Backbone has not separately authorised. In Backbone ac11465, that holds for the runtime only because of its identity (SEC-06):
+- **The identity.** Its Stage B certificate carries a non-routable identity, which the PKI role restricts it to, so the boundary refuses every route. The only thing it can do is complete a handshake.
+- **The authorisation.** Infra #242 records the authorisation as governed data: `workloads.agent-runtime` enrolled, exactly that identity, mTLS required, no Vault role, and no Broker principal, route or event permission.
+- **What the Backbone enforces.** It does not authorise routes per workload, so the effective scope is enforced by the ingress's identity pattern, not by a Backbone policy decision.
+
+The owner decides whether this meets condition 1 for connectivity-only Stage B.
+
