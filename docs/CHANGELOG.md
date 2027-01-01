@@ -16,6 +16,8 @@
     - SEC-05: the signer AppRole is bound to 192.168.45.53/32, the runtime host's address after its VLAN 45 move.
 - 2027-01-01: `crowsnest-prod` moved to 192.168.45.36 (ansible-infra-Crows-Nest#246). ADR-47 and the Crow's Nest example configuration name the new address.
 - ADR-49: status of the B3 and B4 conditions.
+- 2027-01-01, final VLAN 45 configuration: crowsnest-prod 192.168.45.36, crowsnest-runtime 192.168.45.53, Penny 192.168.45.23. The infrastructure's activation checker now refuses a change to either host's address after P0 and any disagreement between crowsnest-prod's Backbone address settings (ansible-infra-Crows-Nest#237).
+- SEC-07: implemented, pending acceptance. A second, independent default-deny layer (tc on the Stage B bridge), owned and restored by the egress guard, is in ansible-infra-Crows-Nest#237 (1ebba43). In the VM rehearsal, single-layer loss, `nft flush ruleset`, a firewalld reload and a reboot gave 0 forbidden connects. SEC-07 stays open until independent and owner acceptance; until then the egress restriction is not described as continuously fail-closed.
 
 Stage B roadmap phase B2 (ADR-49). Production goes from Stage A to Stage B only when the infrastructure's promotion PR pins this release and is merged, with the platform owner's explicit approval. Admission stays closed: no agent, model, director or credential, and the intake refuses every task.
 
